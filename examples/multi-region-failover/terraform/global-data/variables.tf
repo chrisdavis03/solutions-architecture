@@ -11,8 +11,14 @@ variable "secondary_region" {
 }
 
 variable "domain_name" {
-  description = "A public Route 53 hosted zone you already own (e.g. example.com). This stack looks it up and never creates it. Checkout is served at checkout.<domain_name>."
+  description = "The public domain name, e.g. example.com. With create_zone = true a public hosted zone is created for it; with create_zone = false an existing public zone for it is looked up. Checkout is served at checkout.<domain_name>."
   type        = string
+}
+
+variable "create_zone" {
+  description = "true = this stack creates the public hosted zone for domain_name (tofu destroy deletes it). false = look up an existing zone by domain_name (you own the domain and have delegated it)."
+  type        = bool
+  default     = true
 }
 
 variable "orders_table_name" {

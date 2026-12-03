@@ -1,12 +1,30 @@
-# The hosted zone must already exist. Create it outside this repo (or
-# hand-create it) and point your registrar at it. This stack never creates a zone.
+# Public hosted zone for var.domain_name. Toggled by var.create_zone:
+#   create_zone = true   this stack creates the zone. Point your registrar's NS
+#                        records at the zone_name_servers output.
+#   create_zone = false  this stack looks up an existing public zone instead.
+#
+# WARNING: with create_zone = true, `tofu destroy` deletes the zone and therefore
+# all DNS in that domain. The same applies to any other records you add to it.
+resource "aws_route53_zone" "this" {
+  count = var.create_zone ? 1 : 0
+
+  name = var.domain_name
+
+  tags = {
+    Name = "mrf-${var.domain_name}"
+  }
+}
+
 data "aws_route53_zone" "this" {
+  count = var.create_zone ? 0 : 1
+
   name         = var.domain_name
   private_zone = false
 }
 
 locals {
   checkout_fqdn = "checkout.${var.domain_name}"
+  zone_id       = try(aws_route53_zone.this[0].zone_id, data.aws_route53_zone.this[0].zone_id)
 }
 
 # Health check against the PRIMARY API's execute-api hostname, not checkout.<domain>.
@@ -44,7 +62,7 @@ resource "aws_route53_health_check" "primary" {
 resource "aws_route53_record" "checkout_primary" {
   count = var.enable_traffic ? 1 : 0
 
-  zone_id         = data.aws_route53_zone.this.zone_id
+  zone_id         = local.zone_id
   name            = local.checkout_fqdn
   type            = "CNAME"
   ttl             = var.record_ttl
@@ -70,7 +88,7 @@ resource "aws_route53_record" "checkout_primary" {
 resource "aws_route53_record" "checkout_secondary" {
   count = var.enable_traffic ? 1 : 0
 
-  zone_id        = data.aws_route53_zone.this.zone_id
+  zone_id        = local.zone_id
   name           = local.checkout_fqdn
   type           = "CNAME"
   ttl            = var.record_ttl

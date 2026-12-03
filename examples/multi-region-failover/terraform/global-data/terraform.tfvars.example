@@ -2,7 +2,13 @@
 # gitignored by exact name, so real values are never committed. This .example
 # file stays tracked.
 
-domain_name = "example.com" # a public hosted zone you already own
+domain_name = "example.com" # any domain; the stack creates its zone by default
+
+# create_zone = true creates the public hosted zone for domain_name and prints
+# its name servers in the zone_name_servers output. Set it to false to look up
+# an existing public zone you already own and have delegated.
+# WARNING: with true, tofu destroy deletes the zone and every record in it.
+# create_zone = true
 
 # Step 1: apply with enable_traffic = false (tables only).
 enable_traffic = false

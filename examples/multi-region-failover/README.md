@@ -14,10 +14,10 @@ Diagram source: [`diagrams/multi-region-failover.drawio`](../../diagrams/multi-r
 
 ## Prerequisites
 
-- **AWS credentials** with permission to manage DynamoDB tables and replicas, Lambda functions and roles, API Gateway HTTP APIs, CloudWatch Logs and Events, Route 53 hosted-zone records and health checks, and IAM roles/policies. `sts:GetCallerIdentity` is handy for a sanity check.
+- **AWS credentials** with permission to manage DynamoDB tables and replicas, Lambda functions and roles, API Gateway HTTP APIs, CloudWatch Logs and Events, Route 53 hosted zones, records and health checks, and IAM roles/policies. `sts:GetCallerIdentity` is handy for a sanity check.
 - **OpenTofu** `tofu` >= 1.6. The stacks are plain HCL and also work with Terraform 1.6+ if you swap the binary in every command below.
 - **Python 3.11 or 3.12** for the test suite.
-- **An existing public Route 53 hosted zone and a domain you own.** This example looks the zone up by name and never creates it. The registrar must already point at the zone's name servers.
+- **A public domain name.** By default (`create_zone = true`) the data stack creates the Route 53 hosted zone; point your registrar's name servers at the `zone_name_servers` output. Set `create_zone = false` to reuse an existing public zone you own and have already delegated.
 
 > **Cost warning.** This runs in two regions. Global Tables roughly double the table write cost and add cross-region replication transfer; the idle Lambdas and HTTP APIs are cheap but not free; the Route 53 health check is billed. Expect a few dollars a month at rest, plus normal request and transfer charges at demo traffic. Destroy the stacks when you are done (see [Teardown](#teardown)).
 
@@ -34,7 +34,7 @@ examples/multi-region-failover/
 │   └── sweeper.py       # scheduled promotion of pending orders
 ├── terraform/
 │   ├── modules/app-stack/   # shared Lambda + HTTP API module, instantiated per region
-│   ├── global-data/         # tables, replicas, health check, failover records
+│   ├── global-data/         # tables, replicas, hosted zone, health check, failover records
 │   ├── app-primary/         # us-east-1 app stack (sweeper disabled)
 │   └── app-secondary/       # us-west-2 app stack (sweeper enabled)
 └── tests/
@@ -53,22 +53,29 @@ From `examples/multi-region-failover`, set these once and use the same values ev
 
 ```bash
 export EXAMPLE_DIR=$(pwd)          # run this from examples/multi-region-failover
-export DOMAIN=example.com          # the hosted zone you already own
+export DOMAIN=example.com          # any domain name; the stack creates its hosted zone by default
 export PRIMARY_REGION=us-east-1
 export SECONDARY_REGION=us-west-2
 ```
 
 ### Phase 1 — data
 
-Create the Global Tables and their replicas. Traffic resources stay off.
+Create the Global Tables and their replicas (and, by default, the public hosted zone). Traffic resources stay off.
 
 ```bash
 cd "$EXAMPLE_DIR/terraform/global-data"
 cp terraform.tfvars.example terraform.tfvars
 # Edit terraform.tfvars: set domain_name, and the regions if you changed them.
-# Leave enable_traffic = false.
+# create_zone defaults to true and creates the hosted zone; set it to false to
+# reuse an existing zone. Leave enable_traffic = false.
 tofu init
 tofu apply
+```
+
+If the stack created the zone (`create_zone = true`), read the name servers and set them at your registrar. Resolution of `checkout.$DOMAIN` depends on that delegation:
+
+```bash
+tofu output zone_name_servers
 ```
 
 Verify the replica is live before moving on:
@@ -313,6 +320,8 @@ tofu destroy
 
 Deletion protection and point-in-time recovery are **off** for the demo, so the table destroy is immediate and unrecoverable. Do not run this against anything you care about.
 
+With `create_zone = true`, step 3 also deletes the hosted zone and every record in it. Do not point a real domain at a zone this stack owns unless you intend to delete its DNS; set `create_zone = false` and own the zone yourself.
+
 ## Production deltas / not for production
 
 - **No authentication.** The API routes are public. Add an authorizer (JWT, IAM, or Lambda) before exposing anything.
@@ -329,6 +338,7 @@ Deletion protection and point-in-time recovery are **off** for the demo, so the 
 - **Health check stays green when it should be red.** Check the path and hostname on the check (`aws route53 get-health-check --id "$HEALTH_CHECK_ID"`), confirm `enable_sni=true`, and make sure you are editing the check attached to the PRIMARY record, not a different one.
 - **DNS still returns the old region.** The record TTL is 60 s; resolvers and clients may cache longer. Re-run `dig +short "checkout.$DOMAIN"` and try a different resolver.
 - **`ReplicaStatus` is not `ACTIVE`.** Replication is asynchronous. Wait, then re-check `describe-table`. Applies against a table whose replica is still creating can fail.
-- **`data.aws_route53_zone` lookup fails.** The hosted zone must already exist, be public, and match `domain_name`. This stack never creates it. Confirm the zone's name servers are set at your registrar.
+- **`data.aws_route53_zone` lookup fails.** This lookup only runs when `create_zone = false`. Make sure the zone exists, is public, matches `domain_name`, and its name servers are delegated at your registrar.
+- **Destroying the stack removes your DNS.** With `create_zone = true` the hosted zone belongs to this stack, so `tofu destroy` deletes it and every record in the domain. See [Teardown](#teardown) before pointing a real domain at it.
 - **`checkout.<domain>` returns a certificate error or 403.** Expected until you add the API Gateway custom domain described in [Production deltas](#production-deltas--not-for-production). Test the regional endpoints directly.
 - **Checkout returns `409 insufficient_stock` immediately.** The inventory table is empty. Seed the SKU (see [Smoke test](#smoke-test)) or check that `inventory_table_name` matches between the data stack and the app stacks.
