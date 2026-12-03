@@ -18,11 +18,6 @@ output "orders_table_arn" {
   value       = aws_dynamodb_table.orders.arn
 }
 
-output "zone_name_servers" {
-  description = "NS records to set at your registrar when this stack created the hosted zone (create_zone = true). Empty when an existing zone was looked up."
-  value       = try(aws_route53_zone.this[0].name_servers, [])
-}
-
 output "checkout_fqdn" {
   description = "Public failover hostname, checkout.<domain_name>."
   value       = local.checkout_fqdn
