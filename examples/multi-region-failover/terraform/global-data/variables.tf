@@ -36,13 +36,13 @@ variable "enable_traffic" {
 variable "primary_api_hostname" {
   description = "api_hostname output from terraform/app-primary. Used as the health check host and as the fallback CNAME target for the PRIMARY record when primary_record_target is empty. Required when enable_traffic is true."
   type        = string
-  default     = "8n4eifjzc9.execute-api.us-east-1.amazonaws.com"
+  default     = ""
 }
 
 variable "secondary_api_hostname" {
   description = "api_hostname output from terraform/app-secondary. Used as the fallback CNAME target for the SECONDARY record when secondary_record_target is empty. Required when enable_traffic is true."
   type        = string
-  default     = "j5ehlfn1rc.execute-api.us-west-2.amazonaws.com"
+  default     = ""
 }
 
 variable "health_check_interval" {
