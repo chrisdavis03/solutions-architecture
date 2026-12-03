@@ -28,4 +28,10 @@ resource "aws_apigatewayv2_api_mapping" "this" {
   api_id      = aws_apigatewayv2_api.this.id
   domain_name = aws_apigatewayv2_domain_name.this[0].id
   stage       = "$default"
+
+  # API Gateway refuses to delete a stage that a base path mapping references.
+  # Without this, destroy can remove the $default stage first and fail with
+  # "Deleting stage $default failed ... remove all base path mappings".
+  # The mapping must be destroyed before the stage.
+  depends_on = [aws_apigatewayv2_stage.default]
 }

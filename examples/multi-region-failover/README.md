@@ -450,3 +450,19 @@ The script reports these as `[1/6]` through `[6/6]`. `--destroy` adds `[teardown
 
   A `403` usually means the `Host` header matches no mapping, so the record points at a domain this stack did not create. Test the regional endpoints directly with `$PRIMARY_ENDPOINT` to separate a DNS problem from an API problem.
 - **Checkout returns `409 insufficient_stock` immediately.** The inventory table is empty. Seed the SKU (see [Smoke test](#smoke-test)) or check that `inventory_table_name` matches between the data stack and the app stacks.
+- **Destroy fails: `Deleting stage $default failed ... remove all base path mappings`.** The app stack's custom domain still has an API mapping to the `$default` stage. API Gateway will not delete a stage that a base path mapping references. Earlier versions of the module had no ordering between `aws_apigatewayv2_api_mapping.this` and `aws_apigatewayv2_stage.default`, so destroy could remove the stage first. The module now sets `depends_on = [aws_apigatewayv2_stage.default]` on the mapping, so the mapping is destroyed first.
+
+  Recovery, in order:
+  1. If the failed destroy ran on an older module version, re-run `tofu destroy` from the app root (`terraform/app-primary` or `terraform/app-secondary`) after pulling this fix.
+  2. If it still fails, destroy only the mapping, then run the full destroy again:
+     ```bash
+     tofu destroy -target=aws_apigatewayv2_api_mapping.this
+     tofu destroy
+     ```
+  3. As a last resort, delete the mapping directly. Get its ID first, then delete it. Afterwards, run `tofu destroy` again so state matches AWS:
+     ```bash
+     aws apigatewayv2 get-api-mappings --domain-name <checkout host> --region <region>
+     aws apigatewayv2 delete-api-mapping --domain-name <checkout host> --api-mapping-id <id> --region <region>
+     ```
+
+  The teardown order already destroys the app stacks before the certificates in `global-data`, so the custom domain is released before its certificate is deleted. Running the app-stack destroy before the certificate destroy is required; do not reverse them.
