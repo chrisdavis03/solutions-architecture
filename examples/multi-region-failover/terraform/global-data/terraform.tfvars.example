@@ -2,13 +2,17 @@
 # gitignored by exact name, so real values are never committed. This .example
 # file stays tracked.
 
-domain_name = "example.com" # any domain; the stack creates its zone by default
+domain_name = "example.com" # domain whose public Route 53 hosted zone already exists
 
-# create_zone = true creates the public hosted zone for domain_name and prints
-# its name servers in the zone_name_servers output. Set it to false to look up
-# an existing public zone you already own and have delegated.
-# WARNING: with true, tofu destroy deletes the zone and every record in it.
-# create_zone = true
+# The public hosted zone for domain_name must already exist (create it
+# manually in the console or with `aws route53 create-hosted-zone`) and be
+# delegated at your registrar. This stack looks the zone up on every plan and
+# apply; it never creates or deletes it. A missing, private, or mismatched
+# zone makes the lookup fail, even with enable_traffic = false.
+#
+# If you kept a local terraform.tfvars from an older revision, delete any
+# lines for settings this example no longer declares (old hosted-zone and
+# custom-domain options) before applying.
 
 # Step 1: apply with enable_traffic = false (tables only).
 enable_traffic = false
