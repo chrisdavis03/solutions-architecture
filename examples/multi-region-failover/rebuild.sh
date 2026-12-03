@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Rebuild the multi-region-failover example after a teardown.
-# Optionally runs the teardown sequence first (--destroy).
+# Optionally runs the teardown sequence first (--destroy), or only the teardown (--destroy-only).
 # Never edits terraform.tfvars or any tracked file; values are passed as -var overrides.
 # See README.md, section "Rebuild after teardown".
 set -euo pipefail
@@ -21,22 +21,30 @@ CURL_RETRIES="${CURL_RETRIES:-20}"
 FORCE="${FORCE:-0}"
 
 DO_DESTROY=0
+DO_DESTROY_ONLY=0
 DRY_RUN=0
 ASSUME_YES=0
 
 usage() {
   cat <<'EOF'
-Usage: ./rebuild.sh [--destroy] [--dry-run] [--yes] [--help]
+Usage: ./rebuild.sh [--destroy | --destroy-only] [--dry-run] [--yes] [--help]
 
 Rebuilds the multi-region-failover example after a teardown, in dependency order:
 data + certificates -> app stacks (primary, secondary) -> traffic -> smoke test.
+--destroy-only runs the teardown and stops there; nothing is rebuilt.
 
 Flags:
-  --destroy   Run the teardown sequence first (traffic off, app stacks, data stack),
-              wait for both tables to disappear in both regions, then rebuild.
-  --dry-run   Print every mutating command with a [dry-run] prefix and execute nothing.
-  --yes       Skip the interactive "yes" confirmation prompt.
-  --help      Print this help and exit.
+  --destroy       Run the teardown sequence first (traffic off, app stacks, data stack),
+                  wait for both tables to disappear in both regions, then rebuild.
+  --destroy-only  Run the teardown sequence only (same steps as --destroy), wait for the
+                  tables to disappear, then exit 0. No rebuild step and no smoke test.
+                  Does not require empty state.
+  --dry-run       Print every mutating command with a [dry-run] prefix and execute nothing.
+  --yes           Skip the interactive "yes" confirmation prompt.
+  --help          Print this help and exit.
+
+--destroy and --destroy-only are mutually exclusive; passing both exits 1.
+Without a destroy flag, rebuild mode requires every root to have empty state (see FORCE).
 
 Environment:
   DOMAIN               Domain with an existing public Route 53 zone. Default: domain_name
@@ -44,9 +52,15 @@ Environment:
   PRIMARY_REGION       Default: us-east-1
   SECONDARY_REGION     Default: us-west-2
   CHECKOUT_HOSTNAME    Default: checkout.$DOMAIN
-  TABLE_WAIT_SECONDS   Max wait for tables to disappear (--destroy). Default: 600
+  TABLE_WAIT_SECONDS   Max wait for tables to disappear (--destroy, --destroy-only). Default: 600
   CURL_RETRIES         Smoke-test attempts, 5 s apart. Default: 20
-  FORCE=1              Rebuild even if a root already has state (ignored in --dry-run).
+  FORCE=1              Rebuild even if a root already has state (rebuild mode only; ignored
+                       in --dry-run).
+
+Examples:
+  ./rebuild.sh --dry-run --yes      Print the full rebuild plan, execute nothing.
+  ./rebuild.sh --destroy-only       Tear down only; leaves the example empty.
+  ./rebuild.sh --destroy            Tear down, then rebuild.
 
 Never creates or deletes the hosted zone, and never edits terraform.tfvars.
 EOF
@@ -59,12 +73,17 @@ step() { echo; echo "==> $*"; }
 for arg in "$@"; do
   case "$arg" in
     --destroy) DO_DESTROY=1 ;;
+    --destroy-only) DO_DESTROY_ONLY=1 ;;
     --dry-run) DRY_RUN=1 ;;
     --yes) ASSUME_YES=1 ;;
     --help|-h) usage; exit 0 ;;
     *) die "unknown argument: $arg (see --help)" ;;
   esac
 done
+
+if (( DO_DESTROY && DO_DESTROY_ONLY )); then
+  die "--destroy and --destroy-only are mutually exclusive (see --help)"
+fi
 
 # run <dir> <cmd...>: print the command, then run it in <dir> (only print in --dry-run).
 run() {
@@ -168,7 +187,7 @@ state_guard() {
   [[ -z "$resources" ]] && return 0
 
   count=$(grep -c . <<< "$resources")
-  msg="$name still has state ($count resources). Run ./rebuild.sh --destroy first, or set FORCE=1 to rebuild on top of it."
+  msg="$name still has state ($count resources). Run ./rebuild.sh --destroy (or --destroy-only, then rebuild) first, or set FORCE=1 to rebuild on top of it."
   if (( DRY_RUN )); then
     warn "$msg (dry-run: continuing)"
   elif [[ "$FORCE" == "1" ]]; then
@@ -187,11 +206,24 @@ confirm() {
 Target: domain=$DOMAIN  checkout=$CHECKOUT_HOSTNAME
         primary=$PRIMARY_REGION  secondary=$SECONDARY_REGION
 EOF
-  if (( DO_DESTROY )); then
-    echo "First DESTROY: failover records and health check, both app stacks, and the data stack"
-    echo "               (tables, replicas, certificates)."
-  fi
-  cat <<EOF
+  if (( DO_DESTROY_ONLY )); then
+    cat <<EOF
+Action: TEARDOWN ONLY. Nothing will be recreated; the script stops after the tables are gone.
+DESTROY: failover records and health check, both app stacks, and the data stack
+         (tables, replicas, certificates).
+
+EOF
+  else
+    if (( DO_DESTROY )); then
+      cat <<EOF
+Action: TEARDOWN, THEN REBUILD.
+First DESTROY: failover records and health check, both app stacks, and the data stack
+               (tables, replicas, certificates).
+EOF
+    else
+      echo "Action: REBUILD."
+    fi
+    cat <<EOF
 Then CREATE:
   - DynamoDB Global Tables $ORDERS_TABLE and $INVENTORY_TABLE (replicas in $SECONDARY_REGION)
   - two ACM certificates for $CHECKOUT_HOSTNAME (one per region, DNS-validated)
@@ -199,6 +231,7 @@ Then CREATE:
   - Route 53 health check and PRIMARY/SECONDARY failover records (traffic on)
 
 EOF
+  fi
   printf 'Type "yes" to continue: '
   local answer=""
   read -r answer || true
@@ -334,7 +367,8 @@ main() {
   resolve_config
   preflight
 
-  if (( ! DO_DESTROY )); then
+  # Rebuild mode only: both destroy modes skip the guard (--destroy-only is how state gets emptied).
+  if (( ! DO_DESTROY && ! DO_DESTROY_ONLY )); then
     step "State guard (rebuild mode requires empty state)"
     state_guard "$GLOBAL_DIR"
     state_guard "$PRIMARY_DIR"
@@ -343,9 +377,20 @@ main() {
 
   confirm
 
-  if (( DO_DESTROY )); then
+  if (( DO_DESTROY || DO_DESTROY_ONLY )); then
     teardown
   fi
+
+  if (( DO_DESTROY_ONLY )); then
+    echo
+    if (( DRY_RUN )); then
+      echo "Dry run complete. Nothing was executed."
+    else
+      echo "Teardown complete. Nothing was recreated (--destroy-only)."
+    fi
+    return 0
+  fi
+
   rebuild
   echo
   if (( DRY_RUN )); then

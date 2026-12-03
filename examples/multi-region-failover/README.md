@@ -378,13 +378,15 @@ Deletion protection and point-in-time recovery are **off** for the demo, so the 
 ./rebuild.sh --dry-run --yes   # print every mutating command, execute nothing
 ./rebuild.sh                   # rebuild (asks you to type "yes")
 ./rebuild.sh --destroy         # tear down first, wait for the tables to go, then rebuild
+./rebuild.sh --destroy-only    # tear down and stop: no rebuild, no smoke test
 ```
 
 Flags:
 
 | Flag | Effect |
 |------|--------|
-| `--destroy` | Runs the [Teardown](#teardown) sequence first, then waits until `mrf-orders` and `mrf-inventory` no longer exist in both regions. |
+| `--destroy` | Runs the [Teardown](#teardown) sequence first, then waits until `mrf-orders` and `mrf-inventory` no longer exist in both regions, then rebuilds. |
+| `--destroy-only` | Runs the same teardown and table wait, then exits 0. It does not rebuild and does not run the smoke test. It does not require empty state, so it is the way to get an empty example. Mutually exclusive with `--destroy`: passing both exits 1. |
 | `--dry-run` | Prints each mutating command with a `[dry-run]` prefix and runs none of them. Read-only checks (AWS identity, hosted zone, DNS delegation, `tofu state list`) still run. |
 | `--yes` | Skips the confirmation prompt. Without it, the script prints the target and what it will create, and waits for you to type `yes`. |
 | `--help` | Prints usage and the environment variables, then exits 0. |
@@ -397,7 +399,7 @@ Environment variables:
 | `PRIMARY_REGION` | `us-east-1` | Primary region. Passed to the stacks as an override, and used for table polling. |
 | `SECONDARY_REGION` | `us-west-2` | Secondary region, same treatment. |
 | `CHECKOUT_HOSTNAME` | `checkout.$DOMAIN` | Checkout hostname, passed to all three roots. |
-| `TABLE_WAIT_SECONDS` | `600` | How long `--destroy` waits for the tables to disappear. |
+| `TABLE_WAIT_SECONDS` | `600` | How long `--destroy` and `--destroy-only` wait for the tables to disappear. |
 | `CURL_RETRIES` | `20` | Smoke-test attempts against `https://$CHECKOUT_HOSTNAME/healthz`, 5 s apart. |
 | `FORCE` | `0` | Set `FORCE=1` to rebuild even though a root still has state (see below). |
 
@@ -408,7 +410,7 @@ Environment variables:
 - If `dig` is installed, `dig +short NS "$DOMAIN"` includes `awsdns`. Without `dig` the script warns and continues.
 - Each root has a `.terraform` directory. If one is missing, the script runs `tofu init -input=false` in it.
 
-**State guard.** Without `--destroy`, every root (`global-data`, `app-primary`, `app-secondary`) must have an empty `tofu state list`. If one does not, the script stops and tells you to run `--destroy` first. `FORCE=1` overrides this and rebuilds on top of the existing state. In `--dry-run` the guard prints a warning and the plan is still shown.
+**State guard.** Without `--destroy` or `--destroy-only`, every root (`global-data`, `app-primary`, `app-secondary`) must have an empty `tofu state list`. If one does not, the script stops and tells you to run `--destroy` (or `--destroy-only`, then rebuild) first. Both destroy modes skip the guard. `FORCE=1` overrides this and rebuilds on top of the existing state. In `--dry-run` the guard prints a warning and the plan is still shown.
 
 **Dependency order.** The rebuild follows the four phases in [Deploy](#deploy-four-phases), each step blocking on the one before it:
 
@@ -418,9 +420,9 @@ Environment variables:
 4. **Traffic.** `global-data` apply with `enable_traffic=true`, the two API hostnames for the health check, and the two custom domain targets for the failover records.
 5. **Smoke test.** `curl` polls `https://$CHECKOUT_HOSTNAME/healthz` and prints the body on success. If it never succeeds, the script exits 1 and prints the last curl error.
 
-The script reports these as `[1/6]` through `[6/6]`. `--destroy` adds `[teardown 1/4]` through `[teardown 4/4]` in front of them.
+The script reports these as `[1/6]` through `[6/6]`. `--destroy` adds `[teardown 1/4]` through `[teardown 4/4]` in front of them. `--destroy-only` prints only the teardown steps and exits after step 4/4; it never prints `[1/6]` through `[6/6]`.
 
-**Replica wait.** The rebuild does not poll replica status itself. The `global-data` apply creates the replicas and returns when the provider reports them done, and the certificate wait gates the app phase. If you want to check by hand, use the `ReplicaStatus` command in [Phase 1](#phase-1--data). In `--destroy` mode the script polls `aws dynamodb describe-table` every 15 s in both regions for both tables until each returns `ResourceNotFoundException`, or until `TABLE_WAIT_SECONDS` runs out. A table that is already gone counts as done.
+**Replica wait.** The rebuild does not poll replica status itself. The `global-data` apply creates the replicas and returns when the provider reports them done, and the certificate wait gates the app phase. If you want to check by hand, use the `ReplicaStatus` command in [Phase 1](#phase-1--data). In `--destroy` and `--destroy-only` modes the script polls `aws dynamodb describe-table` every 15 s in both regions for both tables until each returns `ResourceNotFoundException`, or until `TABLE_WAIT_SECONDS` runs out. A table that is already gone counts as done.
 
 **Stale tfvars caveat.** The script never edits `terraform.tfvars`. It passes the values that change between runs as `-var` overrides: `domain_name`, `primary_region`, `secondary_region`, `region` (each app root), `enable_custom_domain`, `enable_traffic`, `checkout_hostname`, `checkout_fqdn`, `certificate_arn`, the two API hostnames and the two record targets. Everything else comes from the `terraform.tfvars` files as they are: table names, health check settings, record TTL, the sweeper flag, and the other app settings. If one of those was edited for another deployment, the rebuild will use it. Check those files before you run the script. A stale `enable_custom_domain = false` in that file would drop the certificates on the next apply. Teardown preserves the deployed custom-domain setting: its traffic-off step passes `enable_custom_domain=true` only when certificates exist in `global-data` state (and skips that step if the state is empty). The rebuild steps pass `enable_custom_domain=true` explicitly.
 
