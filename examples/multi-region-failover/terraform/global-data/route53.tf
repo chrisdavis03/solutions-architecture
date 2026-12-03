@@ -23,14 +23,24 @@ data "aws_route53_zone" "this" {
 }
 
 locals {
-  checkout_fqdn = "checkout.${var.domain_name}"
+  checkout_fqdn = var.checkout_hostname != "" ? var.checkout_hostname : "checkout.${var.domain_name}"
   zone_id       = try(aws_route53_zone.this[0].zone_id, data.aws_route53_zone.this[0].zone_id)
+
+  # CNAME targets for the failover records. The custom-domain target is preferred;
+  # the ternary falls back to the raw execute-api host when it is empty, so setups
+  # without a custom domain keep working. This is a ternary rather than coalesce:
+  # coalesce errors when every argument is empty, and these locals are evaluated
+  # on every plan, which would break the enable_traffic = false first apply.
+  primary_record_target   = var.primary_record_target != "" ? var.primary_record_target : var.primary_api_hostname
+  secondary_record_target = var.secondary_record_target != "" ? var.secondary_record_target : var.secondary_api_hostname
 }
 
-# Health check against the PRIMARY API's execute-api hostname, not checkout.<domain>.
-# checkout.<domain> resolves through these very records, so checking it would
-# make the check depend on its own answer. Checking the origin directly is the
-# only way to measure the primary.
+# Health check against the PRIMARY API's raw execute-api hostname, not checkout.<domain>
+# and not the custom-domain target. checkout.<domain> resolves through these very
+# records, so checking it would make the check depend on its own answer. The
+# custom-domain target cannot be checked either: it only routes requests whose
+# Host/SNI is checkout.<domain>, so a health check against it would not match.
+# The raw execute-api host measures the origin directly.
 #
 # enable_sni = true because execute-api serves only its own certificate and
 # needs the SNI hostname during the TLS handshake.
@@ -53,7 +63,7 @@ resource "aws_route53_health_check" "primary" {
   lifecycle {
     precondition {
       condition     = var.primary_api_hostname != ""
-      error_message = "primary_api_hostname must be set when enable_traffic is true (use the api_hostname output of terraform/app-primary)."
+      error_message = "primary_api_hostname must be set when enable_traffic is true (use the api_hostname output of terraform/app-primary; the health check cannot use the custom-domain target)."
     }
   }
 }
@@ -66,7 +76,7 @@ resource "aws_route53_record" "checkout_primary" {
   name            = local.checkout_fqdn
   type            = "CNAME"
   ttl             = var.record_ttl
-  records         = [var.primary_api_hostname]
+  records         = [local.primary_record_target]
   set_identifier  = "primary-${var.primary_region}"
   health_check_id = aws_route53_health_check.primary[0].id
 
@@ -76,8 +86,8 @@ resource "aws_route53_record" "checkout_primary" {
 
   lifecycle {
     precondition {
-      condition     = var.primary_api_hostname != ""
-      error_message = "primary_api_hostname must be set when enable_traffic is true."
+      condition     = local.primary_record_target != ""
+      error_message = "The PRIMARY record needs a target: set primary_record_target (custom_domain_target of terraform/app-primary) or primary_api_hostname."
     }
   }
 }
@@ -92,7 +102,7 @@ resource "aws_route53_record" "checkout_secondary" {
   name           = local.checkout_fqdn
   type           = "CNAME"
   ttl            = var.record_ttl
-  records        = [var.secondary_api_hostname]
+  records        = [local.secondary_record_target]
   set_identifier = "secondary-${var.secondary_region}"
 
   failover_routing_policy {
@@ -101,14 +111,17 @@ resource "aws_route53_record" "checkout_secondary" {
 
   lifecycle {
     precondition {
-      condition     = var.secondary_api_hostname != ""
-      error_message = "secondary_api_hostname must be set when enable_traffic is true (use the api_hostname output of terraform/app-secondary)."
+      condition     = local.secondary_record_target != ""
+      error_message = "The SECONDARY record needs a target: set secondary_record_target (custom_domain_target of terraform/app-secondary) or secondary_api_hostname."
     }
   }
 }
 
-# Not built in this example. Clients connecting to checkout.<domain> will see a
-# TLS certificate mismatch, because execute-api only presents its own
-# certificate for the default hostname. Serving checkout.<domain> properly needs
-# an ACM certificate in each region plus an API Gateway custom domain name and
-# API mapping. Treat that as the next step before any real client uses this host.
+# Custom domain flow (when enable_custom_domain is true, see acm.tf):
+#   1. Each region gets an ACM certificate for checkout_fqdn, validated by DNS
+#      records in this zone.
+#   2. Each app stack gets an API Gateway regional custom domain with that
+#      certificate, and maps it to its stage. The app stack's custom_domain_target
+#      is the regional API Gateway hostname.
+#   3. The failover CNAMEs above point at those custom_domain_target values, so
+#      checkout_fqdn reaches the same routes in either region over valid TLS.

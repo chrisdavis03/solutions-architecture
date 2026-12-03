@@ -2,3 +2,8 @@
 # region               = "us-west-2"
 # orders_table_name    = "mrf-orders"
 # inventory_table_name = "mrf-inventory"
+
+# Custom domain (optional). Only after terraform/global-data has been applied with
+# enable_custom_domain = true. Use the same values there.
+# checkout_hostname = "checkout.example.com"          # global-data checkout_fqdn output
+# certificate_arn   = "arn:aws:acm:us-west-2:111122223333:certificate/..."  # global-data certificate_arn_secondary

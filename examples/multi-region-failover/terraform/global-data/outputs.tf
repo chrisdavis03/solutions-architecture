@@ -32,3 +32,16 @@ output "primary_health_check_id" {
   description = "Route 53 health check ID for the primary. Null until enable_traffic is true."
   value       = try(aws_route53_health_check.primary[0].id, null)
 }
+
+# Feed these into the app roots as certificate_arn (see terraform/app-primary
+# and terraform/app-secondary). Null until enable_custom_domain is true and the
+# certificate has validated.
+output "certificate_arn_primary" {
+  description = "ACM certificate ARN for checkout_fqdn in the primary region. Pass to terraform/app-primary as certificate_arn. Null unless enable_custom_domain is true."
+  value       = try(aws_acm_certificate_validation.primary[0].certificate_arn, null)
+}
+
+output "certificate_arn_secondary" {
+  description = "ACM certificate ARN for checkout_fqdn in the secondary region. Pass to terraform/app-secondary as certificate_arn. Null unless enable_custom_domain is true."
+  value       = try(aws_acm_certificate_validation.secondary[0].certificate_arn, null)
+}

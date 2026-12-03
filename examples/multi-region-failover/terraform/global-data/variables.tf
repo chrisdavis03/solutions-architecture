@@ -40,15 +40,44 @@ variable "enable_traffic" {
 }
 
 variable "primary_api_hostname" {
-  description = "api_hostname output from terraform/app-primary. Required when enable_traffic is true."
+  description = "Raw execute-api host from the api_hostname output of terraform/app-primary. Used ONLY by the Route 53 health check, which must hit the origin directly. Falls back to the CNAME target when primary_record_target is empty. Required when enable_traffic is true."
   type        = string
   default     = ""
 }
 
 variable "secondary_api_hostname" {
-  description = "api_hostname output from terraform/app-secondary. Required when enable_traffic is true."
+  description = "Raw execute-api host from the api_hostname output of terraform/app-secondary. Falls back to the CNAME target when secondary_record_target is empty. Required when enable_traffic is true."
   type        = string
   default     = ""
+}
+
+variable "primary_record_target" {
+  description = "CNAME target for the PRIMARY failover record. Set to custom_domain_target from terraform/app-primary (API Gateway custom domain target). Empty falls back to primary_api_hostname, which keeps the raw execute-api route working."
+  type        = string
+  default     = ""
+}
+
+variable "secondary_record_target" {
+  description = "CNAME target for the SECONDARY failover record. Set to custom_domain_target from terraform/app-secondary. Empty falls back to secondary_api_hostname."
+  type        = string
+  default     = ""
+}
+
+variable "enable_custom_domain" {
+  description = "Create ACM certificates (one per region) and their DNS validation records for the checkout hostname. Keep false until the hosted zone is publicly delegated: ACM DNS validation cannot complete while the domain does not resolve publicly, and the apply would block."
+  type        = bool
+  default     = false
+}
+
+variable "checkout_hostname" {
+  description = "Full hostname for the checkout custom domain, e.g. shop.example.com. Empty means checkout.<domain_name>. Must be a subdomain of domain_name for the ACM certificate and records to be valid."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.checkout_hostname == "" || can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$", var.checkout_hostname))
+    error_message = "checkout_hostname must be empty or a lowercase hostname such as checkout.example.com."
+  }
 }
 
 variable "health_check_interval" {

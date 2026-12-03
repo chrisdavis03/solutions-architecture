@@ -38,3 +38,15 @@ variable "log_retention_days" {
   type        = number
   default     = 7
 }
+
+variable "checkout_hostname" {
+  description = "Custom domain for this API, e.g. checkout.example.com. Comes from the checkout_hostname output of terraform/global-data (or the same value you set there). Empty, or an empty certificate_arn, means no custom domain is created."
+  type        = string
+  default     = ""
+}
+
+variable "certificate_arn" {
+  description = "ACM certificate ARN in this stack's region for checkout_hostname. Comes from certificate_arn_primary or certificate_arn_secondary in terraform/global-data. Empty, or an empty checkout_hostname, means no custom domain is created."
+  type        = string
+  default     = ""
+}
