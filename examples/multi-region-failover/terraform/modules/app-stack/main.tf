@@ -1,13 +1,5 @@
 data "aws_region" "current" {}
 
-data "aws_dynamodb_table" "orders" {
-  name = var.orders_table_name
-}
-
-data "aws_dynamodb_table" "inventory" {
-  name = var.inventory_table_name
-}
-
 locals {
   # Region in the stack name keeps IAM roles (account-global) and functions unique per region.
   stack = "${var.name_prefix}-${data.aws_region.current.name}"

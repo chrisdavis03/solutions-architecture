@@ -26,8 +26,8 @@ resource "aws_lambda_function" "fn" {
 
   environment {
     variables = {
-      ORDERS_TABLE    = data.aws_dynamodb_table.orders.name
-      INVENTORY_TABLE = data.aws_dynamodb_table.inventory.name
+      ORDERS_TABLE    = var.orders_table_name
+      INVENTORY_TABLE = var.inventory_table_name
       LOG_LEVEL       = var.log_level
     }
   }
