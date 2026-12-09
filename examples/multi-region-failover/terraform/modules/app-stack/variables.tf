@@ -16,16 +16,6 @@ variable "inventory_table_name" {
   default     = "mrf-inventory"
 }
 
-variable "orders_table_arn" {
-  description = "ARN of the orders DynamoDB table (from the global-data module)."
-  type        = string
-}
-
-variable "inventory_table_arn" {
-  description = "ARN of the inventory DynamoDB table (from the global-data module)."
-  type        = string
-}
-
 variable "enable_sweeper" {
   description = "Deploy the sweeper Lambda and its 5-minute EventBridge schedule. Enable in one region only, or both regions will promote the same orders."
   type        = bool

@@ -62,8 +62,6 @@ module "app_primary" {
   name_prefix          = var.name_prefix
   orders_table_name    = var.orders_table_name
   inventory_table_name = var.inventory_table_name
-  orders_table_arn     = module.global_data.orders_table_arn
-  inventory_table_arn  = module.global_data.inventory_table_arn
   enable_sweeper       = false
   log_level            = var.log_level
   log_retention_days   = var.log_retention_days
@@ -84,8 +82,6 @@ module "app_secondary" {
   name_prefix          = var.name_prefix
   orders_table_name    = var.orders_table_name
   inventory_table_name = var.inventory_table_name
-  orders_table_arn     = module.global_data.orders_table_arn
-  inventory_table_arn  = module.global_data.inventory_table_arn
   enable_sweeper       = true
   log_level            = var.log_level
   log_retention_days   = var.log_retention_days
