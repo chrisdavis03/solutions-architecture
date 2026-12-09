@@ -19,6 +19,8 @@ diagrams/.render/
 *.tfstate
 *.tfstate.*
 tfplan*
+# Legacy per-root state moved out of the active roots; never track it
+examples/multi-region-failover/terraform/legacy-state/
 # Real variable values (may hold domain names or account data). Exact name only:
 # terraform.tfvars.example must stay tracked.
 terraform.tfvars

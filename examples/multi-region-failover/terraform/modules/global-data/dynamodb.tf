@@ -17,8 +17,6 @@
 #     region, before relying on this for real inventory.
 
 resource "aws_dynamodb_table" "inventory" {
-  provider = aws.primary
-
   name                        = var.inventory_table_name
   billing_mode                = "PAY_PER_REQUEST"
   hash_key                    = "sku"
@@ -45,8 +43,6 @@ resource "aws_dynamodb_table" "inventory" {
 }
 
 resource "aws_dynamodb_table" "orders" {
-  provider = aws.primary
-
   name                        = var.orders_table_name
   billing_mode                = "PAY_PER_REQUEST"
   hash_key                    = "order_id"

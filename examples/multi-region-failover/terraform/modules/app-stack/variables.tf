@@ -5,13 +5,13 @@ variable "name_prefix" {
 }
 
 variable "orders_table_name" {
-  description = "Name of the orders table. Created by terraform/global-data; this module only reads its ARN."
+  description = "Name of the orders table. Created by the global-data module; this module only reads its ARN."
   type        = string
   default     = "mrf-orders"
 }
 
 variable "inventory_table_name" {
-  description = "Name of the inventory table. Created by terraform/global-data; this module only reads its ARN."
+  description = "Name of the inventory table. Created by the global-data module; this module only reads its ARN."
   type        = string
   default     = "mrf-inventory"
 }
@@ -39,14 +39,20 @@ variable "log_retention_days" {
   default     = 7
 }
 
+variable "enable_custom_domain" {
+  description = "Create the API Gateway custom domain and $default API mapping for this region. Must be true only when checkout_fqdn and certificate_arn are provided."
+  type        = bool
+  default     = false
+}
+
 variable "checkout_fqdn" {
-  description = "Public hostname for the regional custom domain, e.g. checkout.example.com. Empty disables the custom domain. Must match the value used in terraform/global-data (checkout_fqdn output)."
+  description = "Public hostname for the regional custom domain, e.g. checkout.example.com. Used only when enable_custom_domain is true. Must match the checkout_fqdn output of the global-data module."
   type        = string
   default     = ""
 }
 
 variable "certificate_arn" {
-  description = "ARN of an ACM certificate for checkout_fqdn in THIS stack's region. Empty disables the custom domain. Use certificate_arn_primary or certificate_arn_secondary from terraform/global-data."
+  description = "ARN of an ACM certificate for checkout_fqdn in THIS stack's region. Used only when enable_custom_domain is true. Use certificate_arn_primary or certificate_arn_secondary from the global-data module."
   type        = string
   default     = ""
 }

@@ -1,0 +1,31 @@
+# Copy to terraform.tfvars (gitignored) and fill in your values.
+#
+# One apply creates everything: the Global Tables, both certificates, both
+# regional app stacks, the health check and the failover records. No phased
+# variables and no hostnames to copy between roots.
+
+# REQUIRED. The public hosted zone for this domain must already exist and be
+# delegated (for example, the awsdns NS records set at your registrar). This
+# root looks the zone up and never creates or deletes it.
+domain_name = "example.com"
+
+# Optional. Empty means checkout.<domain_name>. Must equal domain_name or be a
+# subdomain of it.
+# checkout_hostname = "checkout.example.com"
+
+# Regions. Defaults: primary us-east-1, secondary us-west-2.
+# primary_region   = "us-east-1"
+# secondary_region = "us-west-2"
+
+# Feature toggles. Both default to true.
+#   enable_custom_domain = false  -> no certificates, no custom domains (raw execute-api endpoints)
+#   enable_traffic       = false  -> no health check, no failover records
+# The zone is still looked up with both set to false.
+# enable_custom_domain = true
+# enable_traffic       = true
+
+# Optional overrides for the failover CNAME targets. Leave empty to use the
+# app stacks' custom domain targets (or their execute-api hostnames if no custom
+# domain exists).
+# primary_record_target   = ""
+# secondary_record_target = ""

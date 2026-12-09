@@ -14,5 +14,5 @@ terraform {
 }
 
 # No provider block here on purpose. The calling root configures the region
-# (app-primary or app-secondary), and this module inherits it. That is what
+# (the primary or secondary provider), and this module inherits it. That is what
 # lets one module be instantiated once per region.

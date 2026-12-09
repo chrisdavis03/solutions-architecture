@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
 # Rebuild the multi-region-failover example after a teardown.
-# Optionally runs the teardown sequence first (--destroy), or only the teardown (--destroy-only).
+# Optionally runs the teardown first (--destroy), or only the teardown (--destroy-only).
 # Never edits terraform.tfvars or any tracked file; values are passed as -var overrides.
 # See README.md, section "Rebuild after teardown".
 set -euo pipefail
 
 EXAMPLE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-GLOBAL_DIR="$EXAMPLE_DIR/terraform/global-data"
-PRIMARY_DIR="$EXAMPLE_DIR/terraform/app-primary"
-SECONDARY_DIR="$EXAMPLE_DIR/terraform/app-secondary"
+ENV_ROOT="terraform/env/dev"
 ORDERS_TABLE="mrf-orders"
 INVENTORY_TABLE="mrf-inventory"
 
@@ -29,33 +27,36 @@ usage() {
   cat <<'EOF'
 Usage: ./rebuild.sh [--destroy | --destroy-only] [--dry-run] [--yes] [--help]
 
-Rebuilds the multi-region-failover example after a teardown, in dependency order:
-data + certificates -> app stacks (primary, secondary) -> traffic -> smoke test.
+Rebuilds the multi-region-failover example after a teardown. One OpenTofu root
+(terraform/env/dev) creates everything in a single apply: Global Tables,
+certificates, both regional app stacks, and the failover records. The smoke
+test runs after the apply.
 --destroy-only runs the teardown and stops there; nothing is rebuilt.
 
 Flags:
-  --destroy       Run the teardown sequence first (traffic off, app stacks, data stack),
-                  wait for both tables to disappear in both regions, then rebuild.
-  --destroy-only  Run the teardown sequence only (same steps as --destroy), wait for the
-                  tables to disappear, then exit 0. No rebuild step and no smoke test.
+  --destroy       Run the teardown first (tofu destroy of terraform/env/dev), wait for
+                  both tables to disappear in both regions, then rebuild.
+  --destroy-only  Run the teardown only (same destroy), wait for the tables to
+                  disappear, then exit 0. No apply and no smoke test.
                   Does not require empty state.
   --dry-run       Print every mutating command with a [dry-run] prefix and execute nothing.
   --yes           Skip the interactive "yes" confirmation prompt.
   --help          Print this help and exit.
 
 --destroy and --destroy-only are mutually exclusive; passing both exits 1.
-Without a destroy flag, rebuild mode requires every root to have empty state (see FORCE).
+Without a destroy flag, rebuild mode requires terraform/env/dev to have empty state (see FORCE).
 
 Environment:
   DOMAIN               Domain with an existing public Route 53 zone. Default: domain_name
-                       parsed from terraform/global-data/terraform.tfvars.
+                       parsed from terraform/env/dev/terraform.tfvars.
   PRIMARY_REGION       Default: us-east-1
   SECONDARY_REGION     Default: us-west-2
   CHECKOUT_HOSTNAME    Default: checkout.$DOMAIN
-  TABLE_WAIT_SECONDS   Max wait for tables to disappear (--destroy, --destroy-only). Default: 600
+  TABLE_WAIT_SECONDS   Max wait per table, per region, for it to disappear (--destroy, --destroy-only).
+                       Default: 600 (each of the 4 table/region pairs gets its own 600 s budget)
   CURL_RETRIES         Smoke-test attempts, 5 s apart. Default: 20
-  FORCE=1              Rebuild even if a root already has state (rebuild mode only; ignored
-                       in --dry-run).
+  FORCE=1              Rebuild even if terraform/env/dev already has state (rebuild mode only;
+                       ignored in --dry-run).
 
 Examples:
   ./rebuild.sh --dry-run --yes      Print the full rebuild plan, execute nothing.
@@ -68,7 +69,6 @@ EOF
 
 die() { echo "error: $*" >&2; exit 1; }
 warn() { echo "warning: $*" >&2; }
-step() { echo; echo "==> $*"; }
 
 for arg in "$@"; do
   case "$arg" in
@@ -85,29 +85,19 @@ if (( DO_DESTROY && DO_DESTROY_ONLY )); then
   die "--destroy and --destroy-only are mutually exclusive (see --help)"
 fi
 
-# run <dir> <cmd...>: print the command, then run it in <dir> (only print in --dry-run).
+# run <cmd...>: print the command, then run it (only print in --dry-run).
+# Commands run from EXAMPLE_DIR, so every tofu call uses -chdir=$ENV_ROOT.
 run() {
-  local dir=$1; shift
-  local rel=${dir#"$EXAMPLE_DIR"/}
   if (( DRY_RUN )); then
-    echo "[dry-run] (cd $rel) $*"
+    echo "[dry-run] $*"
     return 0
   fi
-  echo "+ (cd $rel) $*"
-  (cd "$dir" && "$@")
-}
-
-# tofu_output <dir> <name>: read an output. Nothing is applied in --dry-run, so use a placeholder.
-tofu_output() {
-  if (( DRY_RUN )); then
-    echo "<${1##*/} $2>"
-    return 0
-  fi
-  (cd "$1" && tofu output -raw "$2")
+  echo "+ $*"
+  "$@"
 }
 
 parse_domain_from_tfvars() {
-  local file="$GLOBAL_DIR/terraform.tfvars"
+  local file="$EXAMPLE_DIR/$ENV_ROOT/terraform.tfvars"
   [[ -f "$file" ]] || return 0
   sed -n '/^[[:space:]]*domain_name[[:space:]]*=/{s/^[^"]*"\([^"]*\)".*/\1/p;q}' "$file"
 }
@@ -115,26 +105,31 @@ parse_domain_from_tfvars() {
 resolve_config() {
   if [[ -z "$DOMAIN" ]]; then
     DOMAIN="$(parse_domain_from_tfvars)"
-    [[ -n "$DOMAIN" ]] || die "DOMAIN is not set and domain_name could not be read from terraform/global-data/terraform.tfvars. Set DOMAIN=<your-domain>."
+    [[ -n "$DOMAIN" ]] || die "DOMAIN is not set and domain_name could not be read from $ENV_ROOT/terraform.tfvars. Set DOMAIN=<your-domain>."
   fi
   DOMAIN="$(printf '%s' "$DOMAIN" | tr '[:upper:]' '[:lower:]')"
   DOMAIN="${DOMAIN%.}"
   CHECKOUT_HOSTNAME="${CHECKOUT_HOSTNAME:-checkout.$DOMAIN}"
   # Overrides keep the Terraform inputs in step with the values the script checked and polls.
-  GLOBAL_VARS=(-var "domain_name=$DOMAIN" -var "primary_region=$PRIMARY_REGION" -var "secondary_region=$SECONDARY_REGION")
-  PRIMARY_VARS=(-var "region=$PRIMARY_REGION")
-  SECONDARY_VARS=(-var "region=$SECONDARY_REGION")
+  # Both feature flags are pinned to true so a local tfvars change cannot skip the custom domain or traffic.
+  ROOT_VARS=(
+    -var "domain_name=$DOMAIN"
+    -var "checkout_hostname=$CHECKOUT_HOSTNAME"
+    -var "primary_region=$PRIMARY_REGION"
+    -var "secondary_region=$SECONDARY_REGION"
+    -var "enable_custom_domain=true"
+    -var "enable_traffic=true"
+  )
   [[ "$TABLE_WAIT_SECONDS" =~ ^[0-9]+$ ]] || die "TABLE_WAIT_SECONDS must be a whole number of seconds"
   [[ "$CURL_RETRIES" =~ ^[1-9][0-9]*$ ]] || die "CURL_RETRIES must be a positive whole number"
 }
 
 ensure_init() {
-  local dir=$1
-  [[ -d "$dir/.terraform" ]] || run "$dir" tofu init -input=false -no-color
+  [[ -d "$EXAMPLE_DIR/$ENV_ROOT/.terraform" ]] || run tofu -chdir="$ENV_ROOT" init -input=false -no-color
 }
 
 preflight() {
-  step "Preflight"
+  echo "Preflight"
   command -v tofu >/dev/null || die "tofu not found on PATH (install OpenTofu >= 1.6)"
   command -v aws >/dev/null || die "aws CLI not found on PATH"
 
@@ -168,26 +163,34 @@ preflight() {
     warn "dig not found; skipping the delegation check"
   fi
 
-  ensure_init "$GLOBAL_DIR"
-  ensure_init "$PRIMARY_DIR"
-  ensure_init "$SECONDARY_DIR"
+  ensure_init
 }
 
-# In rebuild mode every root must start with empty state.
+# In rebuild mode the root must start with empty state.
 state_guard() {
-  local dir=$1 name resources count msg
-  name=${dir#"$EXAMPLE_DIR/terraform/"}
-  if ! resources=$(cd "$dir" && tofu state list 2>&1); then
+  local resources="" errors="" count msg errfile
+  # stdout holds only resource addresses; stderr (errors and any warnings) goes to a separate file,
+  # so a warning on a successful list can never be counted as a resource.
+  errfile="$(mktemp)"
+  if ! resources=$(tofu -chdir="$ENV_ROOT" state list 2>"$errfile"); then
+    errors="$(cat "$errfile")"
+    rm -f "$errfile"
+    # A root that has never been applied has no state file at all. That is empty state, not an error.
+    [[ "$errors" == *"No state file was found"* ]] && return 0
     if (( DRY_RUN )); then
-      warn "$name: could not list state in dry-run ($resources); state guard skipped"
+      warn "$ENV_ROOT: could not list state in dry-run ($errors); state guard skipped"
       return 0
     fi
-    die "$name: 'tofu state list' failed: $resources"
+    die "$ENV_ROOT: 'tofu state list' failed: $errors"
   fi
+  if [[ -s "$errfile" ]]; then
+    cat "$errfile" >&2
+  fi
+  rm -f "$errfile"
   [[ -z "$resources" ]] && return 0
 
   count=$(grep -c . <<< "$resources")
-  msg="$name still has state ($count resources). Run ./rebuild.sh --destroy (or --destroy-only, then rebuild) first, or set FORCE=1 to rebuild on top of it."
+  msg="$ENV_ROOT still has state ($count resources). Run ./rebuild.sh --destroy (or --destroy-only, then rebuild) first, or set FORCE=1 to rebuild on top of it."
   if (( DRY_RUN )); then
     warn "$msg (dry-run: continuing)"
   elif [[ "$FORCE" == "1" ]]; then
@@ -209,26 +212,26 @@ EOF
   if (( DO_DESTROY_ONLY )); then
     cat <<EOF
 Action: TEARDOWN ONLY. Nothing will be recreated; the script stops after the tables are gone.
-DESTROY: failover records and health check, both app stacks, and the data stack
-         (tables, replicas, certificates).
+DESTROY: everything in $ENV_ROOT: failover records and health check, both app stacks,
+         certificates, and the Global Tables (with replicas).
 
 EOF
   else
     if (( DO_DESTROY )); then
       cat <<EOF
 Action: TEARDOWN, THEN REBUILD.
-First DESTROY: failover records and health check, both app stacks, and the data stack
-               (tables, replicas, certificates).
+First DESTROY: everything in $ENV_ROOT (failover records and health check, both app stacks,
+               certificates, and the Global Tables with replicas).
 EOF
     else
       echo "Action: REBUILD."
     fi
     cat <<EOF
-Then CREATE:
+Then CREATE (one apply):
   - DynamoDB Global Tables $ORDERS_TABLE and $INVENTORY_TABLE (replicas in $SECONDARY_REGION)
   - two ACM certificates for $CHECKOUT_HOSTNAME (one per region, DNS-validated)
   - API Gateway HTTP APIs, Lambdas and custom domains in both regions
-  - Route 53 health check and PRIMARY/SECONDARY failover records (traffic on)
+  - Route 53 health check and PRIMARY/SECONDARY failover records
 
 EOF
   fi
@@ -247,6 +250,7 @@ wait_tables_gone() {
         echo "[dry-run] poll: aws dynamodb describe-table --region $region --table-name $table until ResourceNotFoundException (timeout ${TABLE_WAIT_SECONDS}s)"
         continue
       fi
+      # Per-table budget: each table/region pair gets its own TABLE_WAIT_SECONDS deadline.
       deadline=$(( SECONDS + TABLE_WAIT_SECONDS ))
       while true; do
         if err=$(aws dynamodb describe-table --region "$region" --table-name "$table" --output json 2>&1 >/dev/null); then
@@ -264,40 +268,13 @@ wait_tables_gone() {
   done
 }
 
-# traffic_off: teardown step 1. Skips the apply when global-data state is empty (so it cannot
-# create tables or certificates just to destroy them). Otherwise it passes enable_custom_domain=true
-# only when certificates are in state, so the apply cannot plan to destroy them.
-traffic_off() {
-  local resources cert_flag=()
-  if ! resources=$(cd "$GLOBAL_DIR" && tofu state list 2>&1); then
-    (( DRY_RUN )) || die "global-data: 'tofu state list' failed: $resources"
-    warn "global-data: state unreadable in dry-run ($resources); printing enable_custom_domain=true as the safe default"
-    cert_flag=(-var "enable_custom_domain=true")
-  elif [[ -z "$resources" ]]; then
-    echo "    global-data state is empty; nothing to turn off"
-    return 0
-  elif grep -Eq '^aws_acm_certificate(_validation)?[.[]' <<< "$resources"; then
-    echo "    certificates in global-data state; passing enable_custom_domain=true to keep them"
-    cert_flag=(-var "enable_custom_domain=true")
-  else
-    echo "    no certificates in global-data state; enable_custom_domain not passed"
-  fi
-  run "$GLOBAL_DIR" tofu apply -input=false -no-color -auto-approve "${GLOBAL_VARS[@]}" \
-    ${cert_flag[@]+"${cert_flag[@]}"} -var "enable_traffic=false"
-}
-
+# Teardown: one destroy. OpenTofu removes the failover records and health check
+# before the app stacks, and the custom domains before the certificates.
 teardown() {
-  step "[teardown 1/4] Traffic off (failover records and health check)"
-  traffic_off
+  echo "Teardown: destroying $ENV_ROOT"
+  run tofu -chdir="$ENV_ROOT" destroy -input=false -no-color -auto-approve "${ROOT_VARS[@]}"
 
-  step "[teardown 2/4] Destroy app stacks (custom domains release before certificates)"
-  run "$SECONDARY_DIR" tofu destroy -input=false -no-color -auto-approve "${SECONDARY_VARS[@]}"
-  run "$PRIMARY_DIR" tofu destroy -input=false -no-color -auto-approve "${PRIMARY_VARS[@]}"
-
-  step "[teardown 3/4] Destroy data stack (tables, replicas, certificates)"
-  run "$GLOBAL_DIR" tofu destroy -input=false -no-color -auto-approve "${GLOBAL_VARS[@]}"
-
-  step "[teardown 4/4] Wait for tables to disappear in both regions"
+  echo "Waiting for tables to disappear in both regions"
   wait_tables_gone
 }
 
@@ -321,58 +298,25 @@ smoke_test() {
   die "smoke test failed after $CURL_RETRIES attempts. Last curl error: $body"
 }
 
+# Rebuild: one apply creates the whole stack. OpenTofu orders the work from the
+# references in terraform/env/dev/main.tf.
 rebuild() {
-  step "[1/6] Data + certificates"
-  run "$GLOBAL_DIR" tofu apply -input=false -no-color -auto-approve "${GLOBAL_VARS[@]}" \
-    -var "enable_custom_domain=true" -var "enable_traffic=false" \
-    -var "checkout_hostname=$CHECKOUT_HOSTNAME"
+  echo "Apply: $ENV_ROOT (data, certificates, app stacks, traffic)"
+  run tofu -chdir="$ENV_ROOT" apply -input=false -no-color -auto-approve "${ROOT_VARS[@]}"
 
-  step "[2/6] Read certificate ARNs"
-  local cert_p cert_s
-  cert_p=$(tofu_output "$GLOBAL_DIR" certificate_arn_primary)
-  cert_s=$(tofu_output "$GLOBAL_DIR" certificate_arn_secondary)
-  echo "    primary:   $cert_p"
-  echo "    secondary: $cert_s"
-
-  step "[3/6] App stack: primary ($PRIMARY_REGION)"
-  run "$PRIMARY_DIR" tofu apply -input=false -no-color -auto-approve "${PRIMARY_VARS[@]}" \
-    -var "checkout_fqdn=$CHECKOUT_HOSTNAME" -var "certificate_arn=$cert_p"
-  local p_host p_target
-  p_host=$(tofu_output "$PRIMARY_DIR" api_hostname)
-  p_target=$(tofu_output "$PRIMARY_DIR" custom_domain_target)
-  echo "    api_hostname=$p_host"
-  echo "    custom_domain_target=$p_target"
-
-  step "[4/6] App stack: secondary ($SECONDARY_REGION)"
-  run "$SECONDARY_DIR" tofu apply -input=false -no-color -auto-approve "${SECONDARY_VARS[@]}" \
-    -var "checkout_fqdn=$CHECKOUT_HOSTNAME" -var "certificate_arn=$cert_s"
-  local s_host s_target
-  s_host=$(tofu_output "$SECONDARY_DIR" api_hostname)
-  s_target=$(tofu_output "$SECONDARY_DIR" custom_domain_target)
-  echo "    api_hostname=$s_host"
-  echo "    custom_domain_target=$s_target"
-
-  step "[5/6] Traffic on (health check + failover records)"
-  run "$GLOBAL_DIR" tofu apply -input=false -no-color -auto-approve "${GLOBAL_VARS[@]}" \
-    -var "enable_custom_domain=true" -var "enable_traffic=true" \
-    -var "checkout_hostname=$CHECKOUT_HOSTNAME" \
-    -var "primary_api_hostname=$p_host" -var "secondary_api_hostname=$s_host" \
-    -var "primary_record_target=$p_target" -var "secondary_record_target=$s_target"
-
-  step "[6/6] Smoke test"
+  echo "Smoke test"
   smoke_test
 }
 
 main() {
+  cd "$EXAMPLE_DIR"
   resolve_config
   preflight
 
   # Rebuild mode only: both destroy modes skip the guard (--destroy-only is how state gets emptied).
   if (( ! DO_DESTROY && ! DO_DESTROY_ONLY )); then
-    step "State guard (rebuild mode requires empty state)"
-    state_guard "$GLOBAL_DIR"
-    state_guard "$PRIMARY_DIR"
-    state_guard "$SECONDARY_DIR"
+    echo "State guard (rebuild mode requires empty state)"
+    state_guard
   fi
 
   confirm
