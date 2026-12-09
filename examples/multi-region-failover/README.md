@@ -216,7 +216,7 @@ The script never parses the response of `update-health-check`. That response has
 | `preflight` | Checks `tofu`, `aws`, `curl`, `python3` on `PATH`; reads the six outputs; reads the health check's `Disabled`, `Inverted`, `ResourcePath` and `FailureThreshold` with `get-health-check` (read-only) and records the two originals; `GET`s both regional `/healthz`. Refuses to start if the check is disabled or inverted, or has no resource path. | The example is applied, both regions are healthy, and the check is in a state a drill can use. |
 | `ensure-sku` | Creates `drill-sku` at `DRILL_SKU_QUANTITY` (100000) **only if it does not exist**; leaves an existing quantity alone. | The drill has stock and never touches a real SKU. |
 | `seed-primary` | `POST`s `--orders` (default 3) checkouts to the primary execute-api endpoint (`drill-<epoch>-NN`). | The primary accepts writes right before the flap, and gives the integrity phase orders written on the primary. |
-| `failover` | `aws route53 update-health-check --resource-path "$TRIGGER_PATH" --failure-threshold 1` (default `TRIGGER_PATH=/failover-drill-unhealthy`), re-reads the check to confirm both values, then polls `https://$CHECKOUT_FQDN/healthz` until `region` is the secondary. | The failover records move traffic, and reports how long it took. |
+| `failover` | `aws route53 update-health-check --resource-path "$TRIGGER_PATH" --failure-threshold "$TRIGGER_FAILURE_THRESHOLD"` (default `TRIGGER_PATH=/failover-drill-unhealthy`, default `TRIGGER_FAILURE_THRESHOLD=1`), re-reads the check to confirm both values, then polls `https://$CHECKOUT_FQDN/healthz` until `region` is the secondary. | The failover records move traffic, and reports how long it took. |
 | `seed-secondary` | `POST`s another `--orders` to the secondary execute-api endpoint (`drill-<epoch>-s-NN`). | The standby accepts writes directly while it is serving. |
 | `integrity` | Reads every drill order from both regions with `--consistent-read`, waits until both copies agree on `sku`/`quantity`/`status`, and measures per-order replication lag. | Writes reached both replicas; the lag is an empirical RPO. |
 | `idempotency` | Replays the first primary order unchanged (expects 200 and no inventory movement), then replays it with a different quantity (expects 409 `order_id_conflict`). | Replay is a no-op and a conflicting reuse of an `order_id` is rejected. |
@@ -225,7 +225,7 @@ The script never parses the response of `update-health-check`. That response has
 
 The failover phase prints a live `HTTP <code> region=<region>` line on every poll and the summary reports the measured failover and failback durations, plus max and mean replication lag.
 
-The script's trigger is fast. It points the check at `TRIGGER_PATH` and sets the failure threshold to 1, so the check reports the primary unhealthy after one failed probe: about one check interval (30 s with the default interval). The 60 s record TTL and Route 53 publication time add to that. The script reports the measured failover time.
+The script's trigger is fast. It points the check at `TRIGGER_PATH` and sets the failure threshold to `TRIGGER_FAILURE_THRESHOLD` (default 1), so with the default it reports the primary unhealthy after one failed probe: about one check interval (30 s with the default interval). Each extra failure required adds one check interval, so a threshold of 3 is about 90 s. The 60 s record TTL and Route 53 publication time add to that. The script reports the measured failover time.
 
 When the check fails on its own instead (modes b and c below), the threshold you configured applies: with a 30 s interval and 3 consecutive failures, the primary is marked unhealthy after about 90 s. Either way the budget is well inside the 5-minute RTO.
 
@@ -300,6 +300,7 @@ Run `./failover-drill.sh --help` for the full flag list.
 | `--dry-run` | Print every mutation and API call; execute none. |
 | `--orders N` | Orders seeded per batch, primary and secondary. Default `3`; must be 1–50 (cost guard). |
 | `--interval S` | Polling interval in seconds. Default `15`. |
+| `--trigger-failure-threshold N` | Failed health checks before Route 53 marks the primary unhealthy during the failover. Must be 1–10. Default `1`. |
 | `--failover-timeout S` | Max wait for failover and failback. Default `600`. |
 | `--replica-timeout S` | Max wait for each order to replicate to both regions. Default `300`. |
 | `--sweep-wait S` | Max wait for the sweeper to fulfil every order. Default `600`. |
@@ -310,7 +311,7 @@ Run `./failover-drill.sh --help` for the full flag list.
 | `--no-ensure-sku` | Do not create or verify the drill SKU. |
 | `--help`, `-h` | Print usage and exit. |
 
-Environment variables use the same names as the flags: `PRIMARY_REGION`, `SECONDARY_REGION`, `ORDERS`, `SKU` (default `drill-sku`), `POLL_INTERVAL`, `FAILOVER_TIMEOUT`, `REPLICA_TIMEOUT`, `SWEEP_WAIT`, and `DRILL_SKU_QUANTITY`. `TRIGGER_PATH` (default `/failover-drill-unhealthy`) is the health check path the drill points at to fail the primary over. It must start with `/`, must not be the check's own resource path (`/healthz` in this example), and should be a path the primary API does not serve. A summary block from every live run is appended to `data/fail-over-drill.log`.
+Environment variables use the same names as the flags: `PRIMARY_REGION`, `SECONDARY_REGION`, `ORDERS`, `SKU` (default `drill-sku`), `POLL_INTERVAL`, `FAILOVER_TIMEOUT`, `REPLICA_TIMEOUT`, `SWEEP_WAIT`, and `DRILL_SKU_QUANTITY`. `TRIGGER_PATH` (default `/failover-drill-unhealthy`) is the health check path the drill points at to fail the primary over. It must start with `/`, must not be the check's own resource path (`/healthz` in this example), and should be a path the primary API does not serve. `TRIGGER_FAILURE_THRESHOLD` (default `1`, the `--trigger-failure-threshold` flag) is the `FailureThreshold` set during the failover; it must be an integer from 1 to 10. The original threshold is restored on failback either way. A summary block from every live run is appended to `data/fail-over-drill.log`.
 
 ### Manual fallback
 

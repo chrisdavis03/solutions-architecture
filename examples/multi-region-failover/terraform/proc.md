@@ -65,7 +65,7 @@ One run does the whole sequence:
 1. **preflight** — checks `tofu`, `aws`, `curl`, `python3`; reads the six outputs; `GET`s both regional `/healthz`.
 2. **ensure-sku** — creates `drill-sku` (100000 units) only if it is missing, so the drill never consumes a real SKU.
 3. **seed-primary** — posts orders to the primary execute-api endpoint.
-4. **failover** — points the Route 53 health check at a failing path (`--resource-path "$TRIGGER_PATH"`, default `/failover-drill-unhealthy`) with `--failure-threshold 1`, re-reads the check to confirm, and polls the custom-domain `/healthz` until `region` is the secondary. Detection takes about the check interval × failure threshold, plus the DNS record TTL.
+4. **failover** — points the Route 53 health check at a failing path (`--resource-path "$TRIGGER_PATH"`, default `/failover-drill-unhealthy`) with `--failure-threshold "$TRIGGER_FAILURE_THRESHOLD"` (default `1`, set with `--trigger-failure-threshold N`, 1–10), re-reads the check to confirm, and polls the custom-domain `/healthz` until `region` is the secondary. Detection takes about the check interval × failure threshold, plus the DNS record TTL. For example, a 30 s interval with `--trigger-failure-threshold 3` takes about 90 s.
 5. **seed-secondary** — posts more orders to the secondary execute-api endpoint.
 6. **integrity** — reads every drill order from both regions with consistent reads, waits for the copies to agree, and reports max/mean replication lag.
 7. **idempotency** — replays an order unchanged (expects 200, no inventory movement) and with a different quantity (expects 409 `order_id_conflict`).
@@ -80,7 +80,7 @@ If a run fails after the check was changed and before failback finishes, its exi
 
 > **Disabling the health check does not cause failover.** Route 53 treats `Disabled=true` as "always healthy", so traffic stays on the primary. The drill does not disable the check. It points the check at a failing path instead.
 
-Run `./failover-drill.sh --help` for every flag (`--orders`, `--interval`, `--failover-timeout`, `--replica-timeout`, `--sweep-wait`, `--skip-integrity`, `--skip-sweeper`, `--no-ensure-sku`, and the rest).
+Run `./failover-drill.sh --help` for every flag (`--orders`, `--interval`, `--trigger-failure-threshold`, `--failover-timeout`, `--replica-timeout`, `--sweep-wait`, `--skip-integrity`, `--skip-sweeper`, `--no-ensure-sku`, and the rest).
 
 The script sets `AWS_PAGER=cat` and captures every `aws` call, so it never opens a pager. When you run the `aws` commands below by hand, the CLI may page its JSON output in `less`; either `export AWS_PAGER=cat` in your shell or add `--no-cli-pager` to each command. `--no-cli-pager` is not in every CLI version, so the script itself uses `AWS_PAGER=cat`. The manual commands below use `--query` so they work without `jq`.
 

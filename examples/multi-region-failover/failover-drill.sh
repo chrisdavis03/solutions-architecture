@@ -28,6 +28,8 @@ SKU="${SKU:-drill-sku}"
 # Path the health check is pointed at to make the primary report unhealthy. The
 # primary API returns 404 here, which Route 53 counts as a failed check.
 TRIGGER_PATH="${TRIGGER_PATH:-/failover-drill-unhealthy}"
+# Consecutive failed checks before Route 53 marks the primary unhealthy (1-10).
+TRIGGER_FAILURE_THRESHOLD="${TRIGGER_FAILURE_THRESHOLD:-1}"
 POLL_INTERVAL="${POLL_INTERVAL:-15}"
 FAILOVER_TIMEOUT="${FAILOVER_TIMEOUT:-600}"
 REPLICA_TIMEOUT="${REPLICA_TIMEOUT:-300}"
@@ -83,6 +85,9 @@ Options:
   --dry-run                Print every mutating/API command and execute nothing.
   --orders N               Number of orders seeded per batch, 1-50. Default: 3
   --interval S             Polling interval in seconds. Default: 15
+  --trigger-failure-threshold N
+                           Failed health checks before the primary is marked unhealthy,
+                           1-10. Default: 1
   --failover-timeout S     Max seconds to wait for failover/failback. Default: 600
   --replica-timeout S      Max seconds to wait for each order to replicate. Default: 300
   --sweep-wait S           Max seconds to wait for the sweeper. Default: 600
@@ -100,6 +105,9 @@ Environment (same names as the flags):
   SKU                  Default: drill-sku
   TRIGGER_PATH         Health check path used to fail the primary over. Must start with
                        "/" and differ from the check's own ResourcePath. Default: /failover-drill-unhealthy
+  TRIGGER_FAILURE_THRESHOLD
+                       Failed health checks before the primary is marked unhealthy, 1-10.
+                       Default: 1
   POLL_INTERVAL        Default: 15
   FAILOVER_TIMEOUT     Default: 600
   REPLICA_TIMEOUT      Default: 300
@@ -128,6 +136,7 @@ while [[ $# -gt 0 ]]; do
     --dry-run) DRY_RUN=1; shift ;;
     --orders) require_value "$1" "${2:-}"; ORDERS="$2"; shift 2 ;;
     --interval) require_value "$1" "${2:-}"; POLL_INTERVAL="$2"; shift 2 ;;
+    --trigger-failure-threshold) require_value "$1" "${2:-}"; TRIGGER_FAILURE_THRESHOLD="$2"; shift 2 ;;
     --failover-timeout) require_value "$1" "${2:-}"; FAILOVER_TIMEOUT="$2"; shift 2 ;;
     --replica-timeout) require_value "$1" "${2:-}"; REPLICA_TIMEOUT="$2"; shift 2 ;;
     --sweep-wait) require_value "$1" "${2:-}"; SWEEP_WAIT="$2"; shift 2 ;;
@@ -145,6 +154,8 @@ is_pos_int "$ORDERS" || die "ORDERS must be a positive whole number"
 # ${#ORDERS} <= 3 keeps the arithmetic comparison clear of 64-bit overflow.
 (( ${#ORDERS} <= 3 && ORDERS <= MAX_ORDERS )) || die "ORDERS must be at most $MAX_ORDERS (got $ORDERS)"
 is_pos_int "$POLL_INTERVAL" || die "POLL_INTERVAL must be a positive whole number"
+# Route 53 accepts FailureThreshold 1-10. Pattern rejects 0, 11, and leading zeros.
+[[ "$TRIGGER_FAILURE_THRESHOLD" =~ ^([1-9]|10)$ ]] || die "TRIGGER_FAILURE_THRESHOLD must be a whole number from 1 to 10 (got '$TRIGGER_FAILURE_THRESHOLD')"
 is_pos_int "$FAILOVER_TIMEOUT" || die "FAILOVER_TIMEOUT must be a positive whole number"
 is_pos_int "$REPLICA_TIMEOUT" || die "REPLICA_TIMEOUT must be a positive whole number"
 is_pos_int "$SWEEP_WAIT" || die "SWEEP_WAIT must be a positive whole number"
@@ -510,8 +521,8 @@ phase_seed_primary() {
 phase_failover() {
   if (( DRY_RUN )); then
     print_cmd aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" \
-      --resource-path "$TRIGGER_PATH" --failure-threshold 1
-    echo "[dry-run] then re-read ResourcePath and FailureThreshold with get-health-check and require $TRIGGER_PATH and 1"
+      --resource-path "$TRIGGER_PATH" --failure-threshold "$TRIGGER_FAILURE_THRESHOLD"
+    echo "[dry-run] then re-read ResourcePath and FailureThreshold with get-health-check and require $TRIGGER_PATH and $TRIGGER_FAILURE_THRESHOLD"
     print_cmd curl -sS -m 10 "https://$CHECKOUT_FQDN/healthz"
     echo "[dry-run] poll every ${POLL_INTERVAL}s until region == $SECONDARY_REGION (timeout ${FAILOVER_TIMEOUT}s)"
     return 0
@@ -521,7 +532,7 @@ phase_failover() {
     cat <<EOF
 
 Target: checkout=$CHECKOUT_FQDN  primary=$PRIMARY_REGION  secondary=$SECONDARY_REGION
-Action: point health check $HEALTH_CHECK_ID at $TRIGGER_PATH with failure threshold 1
+Action: point health check $HEALTH_CHECK_ID at $TRIGGER_PATH with failure threshold $TRIGGER_FAILURE_THRESHOLD
         (Route 53 then reports the primary unhealthy) and force traffic to $SECONDARY_REGION.
 EOF
     printf 'Type "yes" to start the failover: '
@@ -536,15 +547,15 @@ EOF
   # Set the flag before the update so the exit trap restores the originals even
   # if the update fails partway.
   HEALTH_CHECK_TRIGGERED_BY_US=1
-  if ! hc_set "$TRIGGER_PATH" 1 "point at $TRIGGER_PATH"; then
+  if ! hc_set "$TRIGGER_PATH" "$TRIGGER_FAILURE_THRESHOLD" "point at $TRIGGER_PATH"; then
     return 1
   fi
 
   local start region deadline
   start="$(now_epoch)"
   deadline=$(( SECONDS + FAILOVER_TIMEOUT ))
-  echo "    health check $HEALTH_CHECK_ID now ResourcePath=$TRIGGER_PATH FailureThreshold=1 (verified)"
-  echo "    detection is about check interval x failure threshold (30s x 1 at the default 30s interval), plus the DNS record TTL"
+  echo "    health check $HEALTH_CHECK_ID now ResourcePath=$TRIGGER_PATH FailureThreshold=$TRIGGER_FAILURE_THRESHOLD (verified)"
+  echo "    detection is about check interval x failure threshold (30s x $TRIGGER_FAILURE_THRESHOLD at the default 30s interval), plus the DNS record TTL"
   echo "    polling https://$CHECKOUT_FQDN/healthz"
   while true; do
     http_request GET "https://$CHECKOUT_FQDN/healthz"
