@@ -1,33 +1,9 @@
-# The public hosted zone for var.domain_name must already exist. It is created
-# manually outside OpenTofu, must be public, and must match var.domain_name.
-# This stack never creates or deletes the zone; it only looks it up.
+# Failover routing for checkout_fqdn: a health-checked PRIMARY record and a
+# SECONDARY record. Both are gated by enable_traffic. When it is false this
+# module creates nothing.
 #
-# `tofu destroy` removes only the health check and failover records this stack
+# `tofu destroy` removes only the health check and failover records this module
 # owns. The hosted zone and any other records in it are left in place.
-#
-# The precondition on checkout_hostname lives here because this lookup is
-# always evaluated, even with enable_traffic and enable_custom_domain false.
-# Cross-variable validation blocks need Terraform 1.9+, and this root allows 1.6.
-data "aws_route53_zone" "this" {
-  name         = var.domain_name
-  private_zone = false
-
-  lifecycle {
-    precondition {
-      condition = (
-        var.checkout_hostname == "" ||
-        lower(trimsuffix(var.checkout_hostname, ".")) == lower(var.domain_name) ||
-        endswith(lower(trimsuffix(var.checkout_hostname, ".")), ".${lower(var.domain_name)}")
-      )
-      error_message = "checkout_hostname must be empty, equal to domain_name, or a subdomain of domain_name (for example checkout.${var.domain_name})."
-    }
-  }
-}
-
-locals {
-  checkout_fqdn = lower(trimsuffix(var.checkout_hostname != "" ? var.checkout_hostname : "checkout.${var.domain_name}", "."))
-  zone_id       = data.aws_route53_zone.this.zone_id
-}
 
 # Health check against the PRIMARY API's execute-api hostname, not checkout.<domain>.
 # checkout.<domain> resolves through these very records, so checking it would
@@ -55,7 +31,7 @@ resource "aws_route53_health_check" "primary" {
   lifecycle {
     precondition {
       condition     = var.primary_api_hostname != ""
-      error_message = "primary_api_hostname must be set when enable_traffic is true (use the api_hostname output of terraform/app-primary)."
+      error_message = "primary_api_hostname must be set when enable_traffic is true (the api_hostname output of the primary app stack)."
     }
   }
 }
@@ -64,8 +40,8 @@ resource "aws_route53_health_check" "primary" {
 resource "aws_route53_record" "checkout_primary" {
   count = var.enable_traffic ? 1 : 0
 
-  zone_id         = local.zone_id
-  name            = local.checkout_fqdn
+  zone_id         = var.zone_id
+  name            = var.checkout_fqdn
   type            = "CNAME"
   ttl             = var.record_ttl
   records         = [var.primary_record_target != "" ? var.primary_record_target : var.primary_api_hostname]
@@ -90,8 +66,8 @@ resource "aws_route53_record" "checkout_primary" {
 resource "aws_route53_record" "checkout_secondary" {
   count = var.enable_traffic ? 1 : 0
 
-  zone_id        = local.zone_id
-  name           = local.checkout_fqdn
+  zone_id        = var.zone_id
+  name           = var.checkout_fqdn
   type           = "CNAME"
   ttl            = var.record_ttl
   records        = [var.secondary_record_target != "" ? var.secondary_record_target : var.secondary_api_hostname]
@@ -104,15 +80,14 @@ resource "aws_route53_record" "checkout_secondary" {
   lifecycle {
     precondition {
       condition     = var.secondary_api_hostname != ""
-      error_message = "secondary_api_hostname must be set when enable_traffic is true (use the api_hostname output of terraform/app-secondary)."
+      error_message = "secondary_api_hostname must be set when enable_traffic is true (the api_hostname output of the secondary app stack)."
     }
   }
 }
 
-# Custom domain (built when enable_custom_domain is true). Each app stack creates
+# Custom domains (built when enable_custom_domain is true). Each app stack creates
 # an API Gateway regional custom domain for checkout_fqdn with the certificate
-# from acm.tf in its own region, and a $default API mapping. Once the failover
-# records point at those custom domain targets (primary_record_target and
-# secondary_record_target), clients see a valid certificate for the checkout
-# hostname. The health check still uses the raw execute-api hostname, which
-# needs no custom domain.
+# from global-data in its own region. Once the failover records point at those
+# custom domain targets (primary_record_target and secondary_record_target),
+# clients see a valid certificate for the checkout hostname. The health check
+# still uses the raw execute-api hostname, which needs no custom domain.

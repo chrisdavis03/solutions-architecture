@@ -1,64 +1,109 @@
-# Multi-Region Failover
+# Multi-Region Failover: manual failover drill
 
-This is a WIP for now.
+This records a manual drill against the example after it moved to the single root `terraform/env/dev`. For the full deploy, teardown, rebuild, and troubleshooting reference, see [README.md](../README.md).
 
 ## Start with a pre-determined domain
 
-I am using chris-davis.dev. This is currently host on Cloudflare so there will be some extra complexity that you will not encounter.
+I am using `chris-davis.dev`, hosted at Cloudflare, so delegation takes an extra step. Create `mrf.chris-davis.dev` as a public hosted zone in Route 53, outside OpenTofu. The zone returns four NS records:
 
-Create Route 53 domain outside of the terraform/tofu infra
-we will create mrf.chris-davis.dev in route53. That will create NS records that will provide 4x nameservers that allow cloudflare to route the sub-domain to AWS.
-
+```text
 ns-737.awsdns-28.net.
 ns-472.awsdns-59.com.
 ns-1218.awsdns-24.org.
 ns-1874.awsdns-42.co.uk.
-
-Once we have this, we need to create 4x NS records in Cloudflare 'named' 'mrf' that each point to these nameservers.
-
-This won't change as often since this is managed outside of TF. TF will alter the NS records related to 'checkout.mrf.chris-davis.dev' based on this examples template.
-
-## We will change the template in the future, but for now, lets record the testing proc.
-
-Hit https://checkout.mrf.chris-davis.dev/healthz
-returns:
-`{"status": "ok", "region": "us-east-1"}`
-This tells us that the primrary region is serving our requests.
-
-? how do we simulate a region outage in this scenario.
-
-> Because you cannot take down AWS's managed API Gateway control or data plane directly, you simulate a Regional outage by breaking routing, throttling traffic to zero, or failing downstream backend
-
-## Simulate an Unresponsive API Gateway Endpoint
-
-There is a the AWS Fault Injecttion Service, but I do not want to spin up any further infra. We are left with 2 options from here. I will user the first option to throttle the primary to zero, simulating a an unresponsive api gateway.
-
-• Throttle Stage Limits to Zero: Update your API Gateway stage throttling settings to 0 requests per second (rate-limit = 0, burst-limit = 0). Every incoming request immediately fails with HTTP 429 Too Many Requests without touching your backend.
-• Attach a Deny-All Resource Policy: Add a resource policy to the REST API that explicitly denies execute-api:Invoke for _ (Principal: "_"), causing all requests to fail with HTTP 403 Forbidden.
-
-I configured this in the AWS Console in us-east-1
-
-I immediately get `{"message":"Too Many Requests"}`
-
-ill come back in 3 min....
-
-- taking longer than expected.
-
-## Test
-
-```
-for i in {1..100}; do echo -n "$(date)    " && curl -s https://checkout.mrf.chris-davis.dev/healthz && sleep 15 && echo -e; done
 ```
 
+Create four NS records in Cloudflare named `mrf`, one for each Route 53 name server. Confirm the delegation:
+
+```bash
+dig +short NS mrf.chris-davis.dev
+```
+
+This does not change often because the zone is managed outside Terraform. OpenTofu looks the zone up by `domain_name` and never creates or deletes it. It writes the ACM validation records for `checkout.mrf.chris-davis.dev` and the failover records into this zone.
+
+## Deploy the current single-root version
+
+From `examples/multi-region-failover`:
+
+```bash
+tofu -chdir=terraform/env/dev init
+tofu -chdir=terraform/env/dev apply
+# or, if the example is already torn down:
+./rebuild.sh --yes
+```
+
+One apply creates the Global Tables and replicas, both ACM certificates, both regional app stacks, and the Route 53 health check and failover records. Capture the outputs used below:
+
+```bash
+export CHECKOUT_FQDN=$(tofu -chdir=terraform/env/dev output -raw checkout_fqdn)
+export PRIMARY_ENDPOINT=$(tofu -chdir=terraform/env/dev output -raw primary_api_endpoint)
+export SECONDARY_ENDPOINT=$(tofu -chdir=terraform/env/dev output -raw secondary_api_endpoint)
+export PRIMARY_REGION=us-east-1
+export SECONDARY_REGION=us-west-2
+```
+
+## Test the healthy path
+
+```bash
+curl -sS "https://$CHECKOUT_FQDN/healthz"
+# {"status": "ok", "region": "us-east-1"}
+```
+
+The primary region is serving.
+
+## Simulate an unresponsive API Gateway endpoint
+
+You cannot take down AWS's managed API Gateway control plane or data plane directly, so simulate a regional outage by breaking routing, throttling traffic to zero, or failing the downstream backend. AWS Fault Injection Service would work, but that means more infrastructure. I used stage throttling.
+
+- **Throttle stage limits to zero.** Set the primary stage's throttling to 0 requests per second (rate limit 0, burst limit 0). Every request fails with HTTP 429 without touching the backend.
+- **Attach a deny-all resource policy.** Deny `execute-api:Invoke` for all principals, so requests fail with HTTP 403.
+
+I configured this in the AWS Console for the primary region (`us-east-1`). The API immediately returns:
+
+```json
+{"message":"Too Many Requests"}
+```
+
+Wait about 3 minutes. The health check runs every 30 s and needs 3 consecutive failures, so the primary is marked unhealthy after about 90 s. Add the 60 s record TTL and Route 53 publication time, and traffic typically moves in 2.5-3 minutes.
+
+## Poll the failover
+
+```bash
+for i in {1..100}; do
+  echo -n "$(date)    "
+  curl -s "https://$CHECKOUT_FQDN/healthz"
+  sleep 15
+  echo
+done
+```
+
+Observed:
+
+```text
 Thu Dec 3 18:29:06 EST 2026 {"status": "ok", "region": "us-east-1"}
-set rate limits to 0 @ 6:30pm
-set rate limits to normal @ 6:33pm ?? will it fail back? -- yes
-set rate limits to 0 @ 6:36pm
-set rate limits to normal @ 6:40pm ?? will it fail back? -- yes
+set rate limits to 0    @ 6:30pm
+set rate limits normal  @ 6:33pm  -> failed back, yes
+set rate limits to 0    @ 6:36pm
+set rate limits normal  @ 6:40pm  -> failed back, yes
+```
 
-this is failing back and forth as expected.
+Traffic failed over and back as expected.
 
-- [ ] todo -- use locust to exceed rate limit ?!
-      This could be bad if exceeding a rate limit causes fail-over.
+To break the health check instead of the stage, use the drill in the README: point the check at `/broken` with `aws route53 update-health-check`. The standby's direct endpoint confirms it is serving:
 
-? do I really need to test write fault tolerance? - maybe leave that for a further/later article
+```bash
+curl -sS "$SECONDARY_ENDPOINT/inventory/widget"
+
+curl -sS -X POST "$SECONDARY_ENDPOINT/checkout" \
+  -H 'content-type: application/json' \
+  -d '{"sku":"widget","quantity":1,"order_id":"drill-1"}'
+```
+
+Restore the check to `/healthz` when you are done.
+
+## Notes
+
+- Throttling the health check path is not the same as failing the backend, but it is enough to show the Route 53 failover.
+- Write fault tolerance is a separate topic. See the README "Split-brain demo" for the last-writer-wins behaviour.
+- Do not apply the old multi-root layout over a live deployment. The old state now lives in `terraform/legacy-state/` and the new root starts empty. See the README section [Adopting a live legacy deployment](../README.md#adopting-a-live-legacy-deployment) for the import and clean-destroy options.
+- A load test that exceeds the rate limit could trigger failover accidentally. Keep that in mind before running locust against the primary.

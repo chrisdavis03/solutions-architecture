@@ -6,6 +6,12 @@ terraform {
       source  = "hashicorp/aws"
       version = "~> 5.60"
     }
+    # Used by the app-stack module (Lambda zip packaging). Declared here so the
+    # root lists every provider the configuration needs.
+    archive = {
+      source  = "hashicorp/archive"
+      version = "~> 2.4"
+    }
   }
 
   # Local state for the demo. Real use needs a remote backend (for example S3
