@@ -11,7 +11,7 @@ variable "secondary_region" {
 }
 
 variable "domain_name" {
-  description = "The public domain name, e.g. example.com. The public hosted zone for it already exists (created manually) and is looked up, never created. Checkout is served at checkout.<domain_name> unless checkout_hostname overrides it."
+  description = "The public domain name, e.g. example.com. The public hosted zone for it already exists (created manually) and is looked up, never created. Checkout is served at checkout.<domain_name>."
   type        = string
 }
 
@@ -34,13 +34,13 @@ variable "enable_traffic" {
 }
 
 variable "primary_api_hostname" {
-  description = "api_hostname output from terraform/app-primary. Used as the health check host and as the fallback CNAME target for the PRIMARY record when primary_record_target is empty. Required when enable_traffic is true."
+  description = "api_hostname output from terraform/app-primary, used as the CNAME target of the PRIMARY failover record and as the health check host. Required when enable_traffic is true."
   type        = string
   default     = ""
 }
 
 variable "secondary_api_hostname" {
-  description = "api_hostname output from terraform/app-secondary. Used as the fallback CNAME target for the SECONDARY record when secondary_record_target is empty. Required when enable_traffic is true."
+  description = "api_hostname output from terraform/app-secondary, used as the CNAME target of the SECONDARY failover record. Required when enable_traffic is true."
   type        = string
   default     = ""
 }
@@ -66,28 +66,4 @@ variable "record_ttl" {
   description = "TTL in seconds for the failover CNAME records. Low TTL keeps clients from caching the old answer for long."
   type        = number
   default     = 60
-}
-
-variable "enable_custom_domain" {
-  description = "Create one Regional ACM certificate per region for the checkout hostname, validated by DNS in the existing zone. Keep false until the zone is delegated. Set true before deploying the app stacks, which need the certificate ARNs from this stack's outputs."
-  type        = bool
-  default     = false
-}
-
-variable "checkout_hostname" {
-  description = "Full public hostname for checkout. Empty means checkout.<domain_name>. Must equal domain_name or be a subdomain of it. Use the same value as checkout_fqdn in both app roots. Changing it issues new certificates, repeats DNS validation, and requires re-applying both app roots."
-  type        = string
-  default     = ""
-}
-
-variable "primary_record_target" {
-  description = "CNAME target for the PRIMARY failover record. Use the custom_domain_target output of terraform/app-primary. Empty falls back to primary_api_hostname (the raw execute-api hostname)."
-  type        = string
-  default     = ""
-}
-
-variable "secondary_record_target" {
-  description = "CNAME target for the SECONDARY failover record. Use the custom_domain_target output of terraform/app-secondary. Empty falls back to secondary_api_hostname (the raw execute-api hostname)."
-  type        = string
-  default     = ""
 }

@@ -2,9 +2,3 @@
 # region               = "us-east-1"
 # orders_table_name    = "mrf-orders"
 # inventory_table_name = "mrf-inventory"
-
-# Custom domain (Phase 3). Leave both empty to serve only the execute-api endpoint.
-# Use the same checkout_fqdn as global-data. certificate_arn must be the ARN in
-# THIS region (us-east-1 here): take certificate_arn_primary from global-data.
-# checkout_fqdn   = "checkout.example.com"
-# certificate_arn = "arn:aws:acm:us-east-1:123456789012:certificate/00000000-0000-0000-0000-000000000000"
