@@ -1,30 +1,17 @@
-# Public hosted zone for var.domain_name. Toggled by var.create_zone:
-#   create_zone = true   this stack creates the zone. Point your registrar's NS
-#                        records at the zone_name_servers output.
-#   create_zone = false  this stack looks up an existing public zone instead.
+# The public hosted zone for var.domain_name must already exist. It is created
+# manually outside OpenTofu, must be public, and must match var.domain_name.
+# This stack never creates or deletes the zone; it only looks it up.
 #
-# WARNING: with create_zone = true, `tofu destroy` deletes the zone and therefore
-# all DNS in that domain. The same applies to any other records you add to it.
-resource "aws_route53_zone" "this" {
-  count = var.create_zone ? 1 : 0
-
-  name = var.domain_name
-
-  tags = {
-    Name = "mrf-${var.domain_name}"
-  }
-}
-
+# `tofu destroy` removes only the health check and failover records this stack
+# owns. The hosted zone and any other records in it are left in place.
 data "aws_route53_zone" "this" {
-  count = var.create_zone ? 0 : 1
-
   name         = var.domain_name
   private_zone = false
 }
 
 locals {
   checkout_fqdn = "checkout.${var.domain_name}"
-  zone_id       = try(aws_route53_zone.this[0].zone_id, data.aws_route53_zone.this[0].zone_id)
+  zone_id       = data.aws_route53_zone.this.zone_id
 }
 
 # Health check against the PRIMARY API's execute-api hostname, not checkout.<domain>.
@@ -110,5 +97,5 @@ resource "aws_route53_record" "checkout_secondary" {
 # Not built in this example. Clients connecting to checkout.<domain> will see a
 # TLS certificate mismatch, because execute-api only presents its own
 # certificate for the default hostname. Serving checkout.<domain> properly needs
-# an ACM certificate in each region plus an API Gateway custom domain name and
-# API mapping. Treat that as the next step before any real client uses this host.
+# a regional custom domain in each region. Treat that as the next step before
+# any real client uses this host.

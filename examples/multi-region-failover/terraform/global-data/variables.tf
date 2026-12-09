@@ -11,14 +11,8 @@ variable "secondary_region" {
 }
 
 variable "domain_name" {
-  description = "The public domain name, e.g. example.com. With create_zone = true a public hosted zone is created for it; with create_zone = false an existing public zone for it is looked up. Checkout is served at checkout.<domain_name>."
+  description = "The public domain name, e.g. example.com. The public hosted zone for it already exists (created manually) and is looked up, never created. Checkout is served at checkout.<domain_name>."
   type        = string
-}
-
-variable "create_zone" {
-  description = "true = this stack creates the public hosted zone for domain_name (tofu destroy deletes it). false = look up an existing zone by domain_name (you own the domain and have delegated it)."
-  type        = bool
-  default     = true
 }
 
 variable "orders_table_name" {
@@ -40,13 +34,13 @@ variable "enable_traffic" {
 }
 
 variable "primary_api_hostname" {
-  description = "api_hostname output from terraform/app-primary. Required when enable_traffic is true."
+  description = "api_hostname output from terraform/app-primary, used as the CNAME target of the PRIMARY failover record and as the health check host. Required when enable_traffic is true."
   type        = string
   default     = ""
 }
 
 variable "secondary_api_hostname" {
-  description = "api_hostname output from terraform/app-secondary. Required when enable_traffic is true."
+  description = "api_hostname output from terraform/app-secondary, used as the CNAME target of the SECONDARY failover record. Required when enable_traffic is true."
   type        = string
   default     = ""
 }
