@@ -1,0 +1,23 @@
+# Copy to terraform.tfvars and fill in your own values. terraform.tfvars is
+# gitignored by exact name, so real values are never committed. This .example
+# file stays tracked.
+
+domain_name = "example.com" # any domain; the stack creates its zone by default
+
+# create_zone = true creates the public hosted zone for domain_name and prints
+# its name servers in the zone_name_servers output. Set it to false to look up
+# an existing public zone you already own and have delegated.
+# WARNING: with true, tofu destroy deletes the zone and every record in it.
+# create_zone = true
+
+# Step 1: apply with enable_traffic = false (tables only).
+enable_traffic = false
+
+# Step 2: after app-primary and app-secondary are applied, fill these in from
+# their api_hostname outputs and set enable_traffic = true.
+# primary_api_hostname   = "abc123xyz.execute-api.us-east-1.amazonaws.com"
+# secondary_api_hostname = "def456uvw.execute-api.us-west-2.amazonaws.com"
+
+# Regions default to us-east-1 (primary) and us-west-2 (secondary).
+# primary_region   = "us-east-1"
+# secondary_region = "us-west-2"
