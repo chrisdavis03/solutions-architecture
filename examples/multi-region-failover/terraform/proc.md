@@ -65,11 +65,11 @@ One run does the whole sequence:
 1. **preflight** — checks `tofu`, `aws`, `curl`, `python3`; reads the six outputs; `GET`s both regional `/healthz`.
 2. **ensure-sku** — creates `drill-sku` (100000 units) only if it is missing, so the drill never consumes a real SKU.
 3. **seed-primary** — posts orders to the primary execute-api endpoint.
-4. **failover** — disables the Route 53 health check (`--no-enabled`) and polls the custom-domain `/healthz` until `region` is the secondary.
+4. **failover** — disables the Route 53 health check (`--disabled`) and polls the custom-domain `/healthz` until `region` is the secondary.
 5. **seed-secondary** — posts more orders to the secondary execute-api endpoint.
 6. **integrity** — reads every drill order from both regions with consistent reads, waits for the copies to agree, and reports max/mean replication lag.
 7. **idempotency** — replays an order unchanged (expects 200, no inventory movement) and with a different quantity (expects 409 `order_id_conflict`).
-8. **failback** — re-enables the check (`--enabled`) and polls until the primary answers.
+8. **failback** — re-enables the check (`--no-disabled`) and polls until the primary answers.
 9. **sweeper** — waits until every drill order is `fulfilled` in the secondary.
 
 The script needs `aws`, `tofu`, `curl`, and `python3`; it does not use `jq`. It appends a summary block to `data/fail-over-drill.log`. If a run fails after disabling the check and before failback finishes, its exit trap re-enables the check, so traffic does not stay pinned to the secondary. `--skip-failback` is the deliberate exception: it leaves the check disabled for inspection, and you must re-enable it yourself.
@@ -84,7 +84,7 @@ If the script cannot run — for example an IAM principal that may not disable t
 export HEALTH_CHECK_ID=$(tofu -chdir=terraform/env/dev output -raw primary_health_check_id)
 
 # Route 53 now treats the primary as unhealthy.
-aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --no-enabled
+aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --disabled
 
 # Wait for the secondary to answer on the public hostname.
 while true; do
@@ -104,7 +104,7 @@ curl -sS -X POST "$SECONDARY_ENDPOINT/checkout" \
   -H 'content-type: application/json' \
   -d '{"sku":"widget","quantity":1,"order_id":"drill-1"}'
 
-aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --enabled
+aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --no-disabled
 ```
 
 ## Throttle alternative (secondary)

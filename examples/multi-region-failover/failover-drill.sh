@@ -274,6 +274,29 @@ phase_preflight() {
   echo "    health check: $HEALTH_CHECK_ID"
   echo "    tables: orders=$ORDERS_TABLE inventory=$INVENTORY_TABLE"
 
+  # Read-only: confirm the health check exists and is currently enabled. If it
+  # is already disabled, traffic is already pinned to the secondary and a drill
+  # would be meaningless, so refuse to start.
+  local hc_disabled hc_err
+  if (( DRY_RUN )); then
+    print_cmd aws route53 get-health-check --health-check-id "$HEALTH_CHECK_ID" \
+      --query 'HealthCheck.HealthCheckConfig.Disabled' --output text
+  else
+    hc_err="$(mktemp)"
+    if ! hc_disabled="$(aws route53 get-health-check --health-check-id "$HEALTH_CHECK_ID" \
+        --query 'HealthCheck.HealthCheckConfig.Disabled' --output text 2>"$hc_err")"; then
+      warn "could not read health check $HEALTH_CHECK_ID: $(<"$hc_err")"
+      rm -f "$hc_err"
+      return 1
+    fi
+    rm -f "$hc_err"
+    if [[ "$hc_disabled" == "True" ]]; then
+      warn "health check is already disabled; re-enable it or traffic is already failed over"
+      return 1
+    fi
+    echo "    health check $HEALTH_CHECK_ID disabled=${hc_disabled:-False}"
+  fi
+
   local url
   for url in "$PRIMARY_API/healthz" "$SECONDARY_API/healthz"; do
     if (( DRY_RUN )); then
@@ -357,7 +380,7 @@ phase_seed_primary() {
 
 phase_failover() {
   if (( DRY_RUN )); then
-    print_cmd aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --no-enabled
+    print_cmd aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --disabled
     print_cmd curl -sS -m 10 "https://$CHECKOUT_FQDN/healthz"
     echo "[dry-run] poll every ${POLL_INTERVAL}s until region == $SECONDARY_REGION (timeout ${FAILOVER_TIMEOUT}s)"
     return 0
@@ -378,7 +401,7 @@ EOF
     fi
   fi
 
-  local -a args=(route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --no-enabled)
+  local -a args=(route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --disabled)
   if ! aws "${args[@]}"; then
     warn "could not disable health check $HEALTH_CHECK_ID"
     return 1
@@ -569,7 +592,7 @@ phase_failback() {
     if (( HOLD_BEFORE_FAILBACK )); then
       echo "[dry-run] would pause for Enter before failback"
     fi
-    print_cmd aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --enabled
+    print_cmd aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --no-disabled
     print_cmd curl -sS -m 10 "https://$CHECKOUT_FQDN/healthz"
     echo "[dry-run] poll every ${POLL_INTERVAL}s until region == $PRIMARY_REGION (timeout ${FAILOVER_TIMEOUT}s)"
     return 0
@@ -580,7 +603,7 @@ phase_failback() {
     read -r _ || true
   fi
 
-  local -a args=(route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --enabled)
+  local -a args=(route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --no-disabled)
   if ! aws "${args[@]}"; then
     warn "could not re-enable health check $HEALTH_CHECK_ID"
     return 1
@@ -715,7 +738,7 @@ cleanup() {
       warn "health check $HEALTH_CHECK_ID left disabled (--skip-failback)"
     else
       warn "drill did not complete failback; re-enabling Route 53 health check $HEALTH_CHECK_ID"
-      if [[ -n "$HEALTH_CHECK_ID" ]] && aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --enabled; then
+      if [[ -n "$HEALTH_CHECK_ID" ]] && aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --no-disabled; then
         warn "health check $HEALTH_CHECK_ID re-enabled"
       else
         warn "could not re-enable health check $HEALTH_CHECK_ID; re-enable it manually"
