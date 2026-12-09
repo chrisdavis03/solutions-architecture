@@ -5,15 +5,25 @@ variable "name_prefix" {
 }
 
 variable "orders_table_name" {
-  description = "Name of the orders table. Created by the global-data module; this module only reads its ARN."
+  description = "Name of the orders table, set as the ORDERS_TABLE Lambda environment variable. Created by the global-data module."
   type        = string
   default     = "mrf-orders"
 }
 
 variable "inventory_table_name" {
-  description = "Name of the inventory table. Created by the global-data module; this module only reads its ARN."
+  description = "Name of the inventory table, set as the INVENTORY_TABLE Lambda environment variable. Created by the global-data module."
   type        = string
   default     = "mrf-inventory"
+}
+
+variable "orders_table_arn" {
+  description = "ARN of the orders DynamoDB table (from the global-data module)."
+  type        = string
+}
+
+variable "inventory_table_arn" {
+  description = "ARN of the inventory DynamoDB table (from the global-data module)."
+  type        = string
 }
 
 variable "enable_sweeper" {

@@ -42,8 +42,8 @@ resource "aws_iam_role_policy" "logs" {
 # Table access, per function. No wildcard actions or resources. GSI access is
 # granted by ARN (<table>/index/<name>), not by a table-wide Query.
 locals {
-  orders_arn    = data.aws_dynamodb_table.orders.arn
-  inventory_arn = data.aws_dynamodb_table.inventory.arn
+  orders_arn    = var.orders_table_arn
+  inventory_arn = var.inventory_table_arn
 
   table_access = {
     # Checkout's TransactWriteItems needs UpdateItem on inventory and PutItem
