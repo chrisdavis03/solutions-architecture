@@ -38,3 +38,15 @@ variable "log_retention_days" {
   type        = number
   default     = 7
 }
+
+variable "checkout_fqdn" {
+  description = "Public hostname for the regional custom domain, e.g. checkout.example.com. Empty disables the custom domain. Must match the value used in terraform/global-data (checkout_fqdn output)."
+  type        = string
+  default     = ""
+}
+
+variable "certificate_arn" {
+  description = "ARN of an ACM certificate for checkout_fqdn in THIS stack's region. Empty disables the custom domain. Use certificate_arn_primary or certificate_arn_secondary from terraform/global-data."
+  type        = string
+  default     = ""
+}
