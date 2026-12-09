@@ -1,6 +1,6 @@
-# Multi-Region Failover: manual failover drill
+# Multi-Region Failover: failover drill procedure
 
-This records a manual drill against the example after it moved to the single root `terraform/env/dev`. For the full deploy, teardown, rebuild, and troubleshooting reference, see [README.md](../README.md).
+This records the drill against the example after it moved to the single root `terraform/env/dev`. For the full deploy, teardown, rebuild, and troubleshooting reference, see [README.md](../README.md).
 
 ## Start with a pre-determined domain
 
@@ -51,33 +51,80 @@ curl -sS "https://$CHECKOUT_FQDN/healthz"
 
 The primary region is serving.
 
-## Simulate an unresponsive API Gateway endpoint
+## Run the drill
 
-You cannot take down AWS's managed API Gateway control plane or data plane directly, so simulate a regional outage by breaking routing, throttling traffic to zero, or failing the downstream backend. AWS Fault Injection Service would work, but that means more infrastructure. I used stage throttling.
-
-- **Throttle stage limits to zero.** Set the primary stage's throttling to 0 requests per second (rate limit 0, burst limit 0). Every request fails with HTTP 429 without touching the backend.
-- **Attach a deny-all resource policy.** Deny `execute-api:Invoke` for all principals, so requests fail with HTTP 403.
-
-I configured this in the AWS Console for the primary region (`us-east-1`). The API immediately returns:
-
-```json
-{"message":"Too Many Requests"}
-```
-
-Wait about 3 minutes. The health check runs every 30 s and needs 3 consecutive failures, so the primary is marked unhealthy after about 90 s. Add the 60 s record TTL and Route 53 publication time, and traffic typically moves in 2.5-3 minutes.
-
-## Poll the failover
+The supported drill is `./failover-drill.sh`. It reads the tofu outputs itself, so the exports above are only needed for the manual checks. Dry-run first, then run it live:
 
 ```bash
-for i in {1..100}; do
-  echo -n "$(date)    "
-  curl -s "https://$CHECKOUT_FQDN/healthz"
+./failover-drill.sh --dry-run --yes   # print every mutation and API call, execute none
+./failover-drill.sh --yes             # live drill
+```
+
+One run does the whole sequence:
+
+1. **preflight** — checks `tofu`, `aws`, `curl`, `python3`; reads the six outputs; `GET`s both regional `/healthz`.
+2. **ensure-sku** — creates `drill-sku` (100000 units) only if it is missing, so the drill never consumes a real SKU.
+3. **seed-primary** — posts orders to the primary execute-api endpoint.
+4. **failover** — disables the Route 53 health check (`--no-enabled`) and polls the custom-domain `/healthz` until `region` is the secondary.
+5. **seed-secondary** — posts more orders to the secondary execute-api endpoint.
+6. **integrity** — reads every drill order from both regions with consistent reads, waits for the copies to agree, and reports max/mean replication lag.
+7. **idempotency** — replays an order unchanged (expects 200, no inventory movement) and with a different quantity (expects 409 `order_id_conflict`).
+8. **failback** — re-enables the check (`--enabled`) and polls until the primary answers.
+9. **sweeper** — waits until every drill order is `fulfilled` in the secondary.
+
+The script needs `aws`, `tofu`, `curl`, and `python3`; it does not use `jq`. It appends a summary block to `data/fail-over-drill.log`. If a run fails after disabling the check and before failback finishes, its exit trap re-enables the check, so traffic does not stay pinned to the secondary. `--skip-failback` is the deliberate exception: it leaves the check disabled for inspection, and you must re-enable it yourself.
+
+Run `./failover-drill.sh --help` for every flag (`--orders`, `--interval`, `--failover-timeout`, `--replica-timeout`, `--sweep-wait`, `--skip-integrity`, `--skip-sweeper`, `--no-ensure-sku`, and the rest).
+
+### Manual fallback
+
+If the script cannot run — for example an IAM principal that may not disable the health check — force the DNS-layer failover by hand. This is the same mechanism, without the seeding, integrity, or sweeper checks:
+
+```bash
+export HEALTH_CHECK_ID=$(tofu -chdir=terraform/env/dev output -raw primary_health_check_id)
+
+# Route 53 now treats the primary as unhealthy.
+aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --no-enabled
+
+# Wait for the secondary to answer on the public hostname.
+while true; do
+  region=$(curl -sS "https://$CHECKOUT_FQDN/healthz" \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin).get("region",""))')
+  echo "region=$region"
+  [ "$region" = "$SECONDARY_REGION" ] && break
   sleep 15
-  echo
 done
 ```
 
-Observed:
+Confirm the standby serves a checkout directly, then fail back:
+
+```bash
+curl -sS "$SECONDARY_ENDPOINT/inventory/widget"
+curl -sS -X POST "$SECONDARY_ENDPOINT/checkout" \
+  -H 'content-type: application/json' \
+  -d '{"sku":"widget","quantity":1,"order_id":"drill-1"}'
+
+aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --enabled
+```
+
+## Throttle alternative (secondary)
+
+The way I first ran this: throttle the primary stage to zero so the health check fails on its own, rather than disabling it. This is a secondary option now. It exercises the health check's detection (the `/healthz` call fails, ~90 s with a 30 s interval and 3 failures), but it only breaks the HTTP path; Lambda, DynamoDB, and the custom domain are untouched, and you must restore the limits yourself.
+
+```bash
+PRIMARY_API_ID=$(aws apigatewayv2 get-apis --region "$PRIMARY_REGION" \
+  --query "Items[?Name=='mrf-us-east-1-api'].ApiId" --output text)
+aws apigatewayv2 update-stage --region "$PRIMARY_REGION" --api-id "$PRIMARY_API_ID" \
+  --stage-name '$default' \
+  --default-route-settings ThrottlingBurstLimit=0,ThrottlingRateLimit=0
+
+# restore (API Gateway defaults)
+aws apigatewayv2 update-stage --region "$PRIMARY_REGION" --api-id "$PRIMARY_API_ID" \
+  --stage-name '$default' \
+  --default-route-settings ThrottlingBurstLimit=5000,ThrottlingRateLimit=10000
+```
+
+The API returns `{"message":"Too Many Requests"}` until you restore it. Observed timing from an earlier run, with the check left enabled:
 
 ```text
 Thu Dec 3 18:29:06 EST 2026 {"status": "ok", "region": "us-east-1"}
@@ -87,23 +134,9 @@ set rate limits to 0    @ 6:36pm
 set rate limits normal  @ 6:40pm  -> failed back, yes
 ```
 
-Traffic failed over and back as expected.
-
-To break the health check instead of the stage, use the drill in the README: point the check at `/broken` with `aws route53 update-health-check`. The standby's direct endpoint confirms it is serving:
-
-```bash
-curl -sS "$SECONDARY_ENDPOINT/inventory/widget"
-
-curl -sS -X POST "$SECONDARY_ENDPOINT/checkout" \
-  -H 'content-type: application/json' \
-  -d '{"sku":"widget","quantity":1,"order_id":"drill-1"}'
-```
-
-Restore the check to `/healthz` when you are done.
-
 ## Notes
 
-- Throttling the health check path is not the same as failing the backend, but it is enough to show the Route 53 failover.
+- The script simulates the failure at the DNS layer (the health check is disabled); the throttle alternative simulates it at the API layer and lets the check detect it. Neither kills the backend. For a compute-level outage, set the primary Lambdas' reserved concurrency to 0 and let the check decide — see the three outage modes in the README.
 - Write fault tolerance is a separate topic. See the README "Split-brain demo" for the last-writer-wins behaviour.
 - Do not apply the old multi-root layout over a live deployment. The old state now lives in `terraform/legacy-state/` and the new root starts empty. See the README section [Adopting a live legacy deployment](../README.md#adopting-a-live-legacy-deployment) for the import and clean-destroy options.
 - A load test that exceeds the rate limit could trigger failover accidentally. Keep that in mind before running locust against the primary.

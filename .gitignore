@@ -42,3 +42,6 @@ venv/
 .terraform.lock.hcl
 
 *.tfstate
+
+# Failover drill summary log (appended by examples/multi-region-failover/failover-drill.sh)
+examples/multi-region-failover/data/fail-over-drill.log

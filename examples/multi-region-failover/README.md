@@ -46,6 +46,7 @@ Diagram source: [`diagrams/multi-region-failover.drawio`](../../diagrams/multi-r
 examples/multi-region-failover/
 ├── README.md
 ├── rebuild.sh               # one-shot rebuild/teardown helper
+├── failover-drill.sh        # scripted failover/failback drill
 ├── lambda/
 │   ├── common.py            # shared helpers: JSON responses, DynamoDB conversion, logging
 │   ├── checkout.py          # POST /checkout
@@ -111,7 +112,7 @@ The apply blocks on `aws_acm_certificate_validation` until ACM reports both cert
 
 The health check targets the primary's raw execute-api hostname, not `checkout.<domain>`, so it measures the origin rather than its own answer. The failover records point at the regional custom-domain targets when a custom domain exists, and fall back to the raw execute-api hostnames when it does not.
 
-Capture the outputs you need for testing and the drill:
+Capture the outputs you need for testing and the manual fallback (`failover-drill.sh` reads them itself):
 
 ```bash
 export CHECKOUT_FQDN=$(tofu output -raw checkout_fqdn)
@@ -191,50 +192,141 @@ If this fails with a certificate error or `403`, the custom domain is not wired 
 
 ## Failover drill
 
-Break the health check by pointing it at a path the handler does not serve. This marks the primary unhealthy without touching the data layer or the API. Run these from `examples/multi-region-failover`:
+`failover-drill.sh` runs the whole drill end to end: it seeds orders, forces a DNS-layer failover, proves the standby serves writes, checks cross-region replication, exercises idempotency, fails back, and waits for the sweeper. Run it from `examples/multi-region-failover`. It reads every value it needs from the tofu outputs, so there is nothing to export or paste first.
 
 ```bash
-export HEALTH_CHECK_ID=$(tofu -chdir=terraform/env/dev output -raw primary_health_check_id)
-
-aws route53 update-health-check \
-  --health-check-id "$HEALTH_CHECK_ID" \
-  --resource-path /broken
-
-aws route53 get-health-check-status --health-check-id "$HEALTH_CHECK_ID"
+./failover-drill.sh --dry-run --yes   # print every mutation and API call, execute none
+./failover-drill.sh --yes             # run the live drill
 ```
 
-Detection math: Route 53 checks every 30 s and needs 3 consecutive failures, so the primary is marked unhealthy after about 90 s. Clients may cache the old answer for up to the 60 s TTL, and Route 53 takes a moment to publish the new answer. Budget roughly **2.5–3 minutes** for traffic to move, which is inside the 5-minute RTO.
+The dry run still resolves outputs, but it mutates nothing and only prints the regional `/healthz` checks (read-only; no calls). Without `--yes` the script prints the target and waits for you to type `yes` before it disables the health check.
 
-Poll DNS and the checkout hostname. The `target` line shows which CNAME target DNS returns, and `region` shows which stack answered:
+### What each phase proves
+
+| Phase | What it does | What it proves |
+|-------|--------------|----------------|
+| `preflight` | Checks `tofu`, `aws`, `curl`, `python3` on `PATH`; reads the six outputs; `GET`s both regional `/healthz`. | The example is applied and both regions are healthy before you start. |
+| `ensure-sku` | Creates `drill-sku` at `DRILL_SKU_QUANTITY` (100000) **only if it does not exist**; leaves an existing quantity alone. | The drill has stock and never touches a real SKU. |
+| `seed-primary` | `POST`s `--orders` (default 3) checkouts to the primary execute-api endpoint (`drill-<epoch>-NN`). | The primary accepts writes right before the flap, and gives the integrity phase orders written on the primary. |
+| `failover` | `aws route53 update-health-check --no-enabled` (disables the check), then polls `https://$CHECKOUT_FQDN/healthz` until `region` is the secondary. | The failover records move traffic, and reports how long it took. |
+| `seed-secondary` | `POST`s another `--orders` to the secondary execute-api endpoint (`drill-<epoch>-s-NN`). | The standby accepts writes directly while it is serving. |
+| `integrity` | Reads every drill order from both regions with `--consistent-read`, waits until both copies agree on `sku`/`quantity`/`status`, and measures per-order replication lag. | Writes reached both replicas; the lag is an empirical RPO. |
+| `idempotency` | Replays the first primary order unchanged (expects 200 and no inventory movement), then replays it with a different quantity (expects 409 `order_id_conflict`). | Replay is a no-op and a conflicting reuse of an `order_id` is rejected. |
+| `failback` | `aws route53 update-health-check --enabled`, then polls until `region` is the primary. | Traffic returns to the primary. |
+| `sweeper` | Waits until every drill order is `fulfilled` in the secondary (the standby runs the sweeper). | The sweeper promotes `pending` orders. |
+
+The failover phase prints a live `HTTP <code> region=<region>` line on every poll and the summary reports the measured failover and failback durations, plus max and mean replication lag.
+
+Disabling the check is immediate — Route 53 treats a disabled check as unhealthy — so that swap is dominated by the 60 s record TTL and Route 53 publication time, often under a minute. When the check fails on its own instead (modes b and c below), add the detection window: a 30 s interval and 3 consecutive failures mark the primary unhealthy after about 90 s. Either way the budget is **2.5–3 minutes**, inside the 5-minute RTO, and the script reports the real number.
+
+### Three ways to simulate an outage
+
+The script uses the first. The others exercise different layers, and each has a tradeoff.
+
+**a. Disable the health check — what the script does.** This simulates "the region is down" at the DNS layer: the origin still works, but Route 53 is told the primary is unhealthy. It is instant, fully reversible, breaks no resources, and never touches the app. It proves the failover records and TTL behaviour. It does *not* prove the health check would notice a real outage — you are making the decision for it.
+
+**b. Throttle the API stage to zero (the old burst=0 drill).** Set the primary stage's rate and burst limits to 0 so every request returns HTTP 429, then restore them. This simulates an API-level outage and does exercise the health check's own detection (the `/healthz` call fails, ~90 s, then failover). It only breaks the HTTP path: Lambda, DynamoDB and the regional custom domain are untouched, and restoring the limits is manual.
 
 ```bash
-while true; do
-  target=$(dig +short "checkout.$DOMAIN" | tail -n1)
-  region=$(curl -sS "https://checkout.mrf.chris-davis.dev/healthz" | jq -r .region)
-  echo "target=$target region=$region"
-  [ "$region" = "$SECONDARY_REGION" ] && break
-  sleep 15
+PRIMARY_API_ID=$(aws apigatewayv2 get-apis --region "$PRIMARY_REGION" \
+  --query "Items[?Name=='mrf-us-east-1-api'].ApiId" --output text)
+aws apigatewayv2 update-stage --region "$PRIMARY_REGION" --api-id "$PRIMARY_API_ID" \
+  --stage-name '$default' \
+  --default-route-settings ThrottlingBurstLimit=0,ThrottlingRateLimit=0
+
+# restore when done (these are API Gateway's defaults)
+aws apigatewayv2 update-stage --region "$PRIMARY_REGION" --api-id "$PRIMARY_API_ID" \
+  --stage-name '$default' \
+  --default-route-settings ThrottlingBurstLimit=5000,ThrottlingRateLimit=10000
+```
+
+**c. Reserved concurrency = 0 on the primary Lambdas.** Set the primary functions' reserved concurrency to 0 so every invocation throttles; `/healthz` fails and Route 53 fails over on its own. This simulates "compute dead, DNS path alive" and catches a stuck-on-broken-primary scenario: the check, not a human, decides whether traffic moves.
+
+```bash
+for fn in healthz checkout inventory; do
+  aws lambda put-function-concurrency --region "$PRIMARY_REGION" \
+    --function-name "mrf-$PRIMARY_REGION-$fn" --reserved-concurrent-executions 0
+done
+
+# restore: removing the reservation returns the function to unreserved concurrency
+for fn in healthz checkout inventory; do
+  aws lambda delete-function-concurrency --region "$PRIMARY_REGION" \
+    --function-name "mrf-$PRIMARY_REGION-$fn"
 done
 ```
 
-`jq` is optional; `python3 -c 'import json,sys; print(json.load(sys.stdin)["region"])'` reads the same field. A successful drill ends with `region=us-west-2`.
+The function and API names above assume the default `name_prefix = "mrf"` and primary region `us-east-1`. Adjust them if you changed either.
 
-Then confirm the standby serves a checkout:
+### Data integrity and the empirical RPO
+
+The integrity phase reads every drill order from both regions with `--consistent-read` and waits until the two copies agree on `sku`, `quantity` (always 1) and `status`. It then prints each order's replication lag and a max/mean line. Lag is measured from the moment an order was `POST`ed to the moment both replicas reported it, so the max is an **empirical RPO**: how much recent data the standby would have been missing if the primary had died at the moment you failed over. Global Tables replicate asynchronously, so this is an observation, not a guarantee. Run the drill a few times to see the spread; use it to decide whether a few seconds of writes can be lost, or whether you need a stronger data strategy.
+
+### Idempotency and conflicts
+
+The idempotency phase talks to the primary execute-api endpoint directly (not the custom domain), so it runs while DNS still points at the secondary. It `POST`s the first primary order twice with the same `order_id` and compares inventory before and after:
+
+- **Same `order_id` and payload → HTTP 200.** The replay is a no-op: the order already exists, the conditional stock decrement did not run again, and inventory is unchanged.
+- **Same `order_id`, different payload (quantity 2) → HTTP 409 `order_id_conflict`.** The order is already written; the API refuses to silently change it. Treat a 409 as a caller bug, not a retryable error.
+
+Conflicts are not merged. If the same `order_id` is later written with a different payload after failback, Global Tables resolve the item copy **last-writer-wins**, so the later write wins outright and the earlier one is dropped.
+
+### Safety and the drill SKU
+
+`failover-drill.sh` changes live AWS resources, so it has guard rails:
+
+- **`--yes` is required for the failover action.** Without it the script prints the target and waits for you to type `yes`.
+- **`--dry-run` prints every mutation and API call and executes none.** The preflight still reads the tofu outputs; it prints the regional `/healthz` checks (read-only; no calls) instead of making them.
+- **An exit trap re-enables the check.** If the run exits early — an error, Ctrl-C, `SIGTERM` — after the script disabled the health check and before failback completed, the trap runs `aws route53 update-health-check --enabled`. A failed drill does not leave traffic pinned to the secondary.
+- **`--skip-failback` is the deliberate exception.** It leaves the check disabled and traffic on the secondary so you can inspect the standby. The trap does not re-enable it in that mode; re-enable it yourself when you are done.
+- **The drill uses a dedicated `drill-sku`.** `ensure-sku` creates it at 100000 units if it is missing, and `--no-ensure-sku` skips the check entirely. Real SKUs are never consumed. Each drill order takes one unit from `drill-sku`, so a long series of drills can eventually exhaust it; delete or reset the item, or pick a different `SKU`, if that happens.
+
+Run `./failover-drill.sh --help` for the full flag list.
+
+| Flag | Effect |
+|------|--------|
+| `--yes` | Skip the confirmation before disabling the health check. |
+| `--dry-run` | Print every mutation and API call; execute none. |
+| `--orders N` | Orders seeded per batch, primary and secondary. Default `3`; must be 1–50 (cost guard). |
+| `--interval S` | Polling interval in seconds. Default `15`. |
+| `--failover-timeout S` | Max wait for failover and failback. Default `600`. |
+| `--replica-timeout S` | Max wait for each order to replicate to both regions. Default `300`. |
+| `--sweep-wait S` | Max wait for the sweeper to fulfil every order. Default `600`. |
+| `--skip-failback` | Leave traffic on the secondary; does not re-enable the check. |
+| `--hold-before-failback` | Pause for Enter before re-enabling the check. |
+| `--skip-integrity` | Skip the cross-region replication check. |
+| `--skip-sweeper` | Skip the sweeper wait. |
+| `--no-ensure-sku` | Do not create or verify the drill SKU. |
+| `--help`, `-h` | Print usage and exit. |
+
+Environment variables use the same names as the flags: `PRIMARY_REGION`, `SECONDARY_REGION`, `ORDERS`, `SKU` (default `drill-sku`), `POLL_INTERVAL`, `FAILOVER_TIMEOUT`, `REPLICA_TIMEOUT`, `SWEEP_WAIT`, and `DRILL_SKU_QUANTITY`. A summary block from every live run is appended to `data/fail-over-drill.log`.
+
+### Manual fallback
+
+If the script cannot run — for example a restricted IAM principal that cannot disable the health check — you can still force the DNS-layer failover by hand. This is the same mechanism the script uses, minus the seeding, integrity and sweeper checks. Run it from `examples/multi-region-failover`:
 
 ```bash
-curl -sS "$SECONDARY_ENDPOINT/inventory/widget"
-curl -sS -X POST "$SECONDARY_ENDPOINT/checkout" \
-  -H 'content-type: application/json' \
-  -d '{"sku":"widget","quantity":1,"order_id":"drill-1"}'
+export CHECKOUT_FQDN=$(tofu -chdir=terraform/env/dev output -raw checkout_fqdn)
+export HEALTH_CHECK_ID=$(tofu -chdir=terraform/env/dev output -raw primary_health_check_id)
+export SECONDARY_REGION=${SECONDARY_REGION:-us-west-2}
+
+# Disable the check: Route 53 now treats the primary as unhealthy.
+aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --no-enabled
+aws route53 get-health-check-status --health-check-id "$HEALTH_CHECK_ID"
+
+# Watch the checkout hostname until the secondary answers.
+while true; do
+  region=$(curl -sS "https://$CHECKOUT_FQDN/healthz" \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin).get("region",""))')
+  echo "region=$region"
+  [ "$region" = "$SECONDARY_REGION" ] && break
+  sleep 15
+done
+
+# Fail back when done.
+aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --enabled
 ```
 
-Restore the check:
-
-```bash
-aws route53 update-health-check \
-  --health-check-id "$HEALTH_CHECK_ID" \
-  --resource-path /healthz
-```
+> An earlier version of this drill pointed the check at a `/broken` path (`aws route53 update-health-check --resource-path /broken`). That still works but is **superseded** by `failover-drill.sh`: disabling the check does not depend on a handler path that might change, and it is one flag to undo. Use the script unless you specifically need the manual steps.
 
 ## Split-brain demo (the teaching moment)
 
@@ -260,13 +352,21 @@ This is deliberate. The example uses a single writer plus failover, not active/a
 
 ## Failback
 
-Restore the health check (the command is at the end of the drill), then wait for the PRIMARY record to pass again and traffic to return:
+`failover-drill.sh` fails back on its own: after the idempotency phase it re-enables the health check and polls until the primary answers. `--skip-failback` is the only way it leaves traffic on the secondary, and that is for inspecting the standby, not a normal finish.
+
+If you disabled the check by hand (see [Manual fallback](#manual-fallback)), re-enable it and wait for the PRIMARY record to pass again and traffic to return:
 
 ```bash
+export CHECKOUT_FQDN=$(tofu -chdir=terraform/env/dev output -raw checkout_fqdn)
+export HEALTH_CHECK_ID=$(tofu -chdir=terraform/env/dev output -raw primary_health_check_id)
+export PRIMARY_REGION=${PRIMARY_REGION:-us-east-1}
+
+aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --enabled
+
 while true; do
-  target=$(dig +short "checkout.$DOMAIN" | tail -n1)
-  region=$(curl -sS "https://checkout.mrf.chris-davis.dev/healthz" | jq -r .region)
-  echo "target=$target region=$region"
+  region=$(curl -sS "https://$CHECKOUT_FQDN/healthz" \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin).get("region",""))')
+  echo "region=$region"
   [ "$region" = "$PRIMARY_REGION" ] && break
   sleep 15
 done
@@ -427,7 +527,7 @@ Environment variables:
 - **Local state, one root.** This is a dev environment: a single root (`terraform/env/dev`) with one local `terraform.tfstate`. For production, use a remote backend with locking (for example S3 with DynamoDB state locking, or HCP Terraform) and create one root per stage (`env/staging`, `env/prod`) so stages cannot share state. Keep the shared logic in `terraform/modules`, and give each environment its own state key or workspace.
 - **Single-writer discipline is required.** The conditional update prevents overselling inside one region, not across replicas. Keep writes in one region, or partition stock per region.
 - **The custom domain is minimal.** Each region has a single-name ACM certificate, a Regional domain with a TLS 1.2 policy, and a `$default` mapping. There is no WAF, no access logging, and no alarm on the domain. Add those before real traffic depends on it.
-- **Automated failover** is a much better fit than mutating a health check by hand. Route 53 Application Recovery Controller (ARC) routing controls give you audited, reversible traffic shifts; the manual drill here is for learning.
+- **Automated failover** is a much better fit than disabling a health check by hand. Route 53 Application Recovery Controller (ARC) routing controls give you audited, reversible traffic shifts; `failover-drill.sh` is a scripted learning drill, not a production control plane.
 - **The sweeper is a stand-in.** EventBridge Global Endpoints are the managed alternative for cross-region event delivery. SQS is regional, so messages sitting in a dead region are trapped — that is exactly why this example runs a sweeper in the standby instead of relying on a queue.
 - **No game day, no confidence.** Schedule the drill and failback; a failover you have not run is a drawing.
 
