@@ -194,6 +194,8 @@ If this fails with a certificate error or `403`, the custom domain is not wired 
 
 `failover-drill.sh` runs the whole drill end to end: it seeds orders, forces a DNS-layer failover, proves the standby serves writes, checks cross-region replication, exercises idempotency, fails back, and waits for the sweeper. Run it from `examples/multi-region-failover`. It reads every value it needs from the tofu outputs, so there is nothing to export or paste first.
 
+For the same drill as a human-run procedure with manual AWS CLI and `curl` commands, acceptance criteria, and rollback, see **[FAILOVER-DRILL.md](FAILOVER-DRILL.md)**. The script automates that procedure.
+
 ```bash
 ./failover-drill.sh --dry-run --yes   # print every mutation and API call, execute none
 ./failover-drill.sh --yes             # run the live drill

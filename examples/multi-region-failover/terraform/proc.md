@@ -2,6 +2,8 @@
 
 This records the drill against the example after it moved to the single root `terraform/env/dev`. For the full deploy, teardown, rebuild, and troubleshooting reference, see [README.md](../README.md).
 
+> **Authoritative runbook:** the step-by-step manual drill, with exact AWS CLI and `curl` commands, acceptance criteria, rollback, and troubleshooting, is [FAILOVER-DRILL.md](../FAILOVER-DRILL.md). The notes below are the short version and keep the Cloudflare/NS delegation setup.
+
 ## Start with a pre-determined domain
 
 I am using `chris-davis.dev`, hosted at Cloudflare, so delegation takes an extra step. Create `mrf.chris-davis.dev` as a public hosted zone in Route 53, outside OpenTofu. The zone returns four NS records:
