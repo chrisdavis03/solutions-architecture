@@ -80,7 +80,7 @@ If a run fails after the check was changed and before failback finishes, its exi
 
 > **Disabling the health check does not cause failover.** Route 53 treats `Disabled=true` as "always healthy", so traffic stays on the primary. The drill does not disable the check. It points the check at a failing path instead.
 
-Run `./failover-drill.sh --help` for every flag (`--orders`, `--interval`, `--trigger-failure-threshold`, `--failover-timeout`, `--replica-timeout`, `--sweep-wait`, `--skip-integrity`, `--skip-sweeper`, `--no-ensure-sku`, and the rest).
+Run `./failover-drill.sh --help` for every flag (`--orders`, `--interval`, `--trigger-failure-threshold`, `--failover-timeout`, `--replica-timeout`, `--sweep-wait`, `--seed-retries`, `--seed-retry-delay`, `--skip-integrity`, `--skip-sweeper`, `--no-ensure-sku`, and the rest). Seed POSTs retry transient failures (`--seed-retries`, default 3; `--seed-retry-delay`, default 5 s), and each failing phase appends a timestamped `detail` line to `data/fail-over-drill.log`.
 
 The script sets `AWS_PAGER=cat` and captures every `aws` call, so it never opens a pager. When you run the `aws` commands below by hand, the CLI may page its JSON output in `less`; either `export AWS_PAGER=cat` in your shell or add `--no-cli-pager` to each command. `--no-cli-pager` is not in every CLI version, so the script itself uses `AWS_PAGER=cat`. The manual commands below use `--query` so they work without `jq`.
 

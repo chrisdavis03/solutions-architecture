@@ -17,7 +17,8 @@ export AWS_PAGER=cat
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_DIR="$SCRIPT_DIR/terraform/env/dev"
 DATA_DIR="$SCRIPT_DIR/data"
-LOG_FILE="$DATA_DIR/fail-over-drill.log"
+# DRILL_LOG overrides the log path (the stub tests point it at a temp file).
+LOG_FILE="${DRILL_LOG:-$DATA_DIR/fail-over-drill.log}"
 
 # Config (environment overrides keep the same names as the flags).
 PRIMARY_REGION="${PRIMARY_REGION:-us-east-1}"
@@ -35,6 +36,9 @@ FAILOVER_TIMEOUT="${FAILOVER_TIMEOUT:-600}"
 REPLICA_TIMEOUT="${REPLICA_TIMEOUT:-300}"
 SWEEP_WAIT="${SWEEP_WAIT:-600}"
 DRILL_SKU_QUANTITY="${DRILL_SKU_QUANTITY:-100000}"
+# Retries for a seed POST that fails transiently (see seed_batch).
+SEED_RETRIES="${DRILL_SEED_RETRIES:-3}"
+SEED_RETRY_DELAY="${DRILL_SEED_RETRY_DELAY:-5}"
 
 ASSUME_YES=0
 DRY_RUN=0
@@ -84,6 +88,9 @@ Options:
   --yes                    Skip the interactive confirmation before failover.
   --dry-run                Print every mutating/API command and execute nothing.
   --orders N               Number of orders seeded per batch, 1-50. Default: 3
+  --seed-retries N         Retries per seed POST on transient failures (429, 500, 502,
+                           503, 504, or 409 insufficient_stock), 0-10. Default: 3
+  --seed-retry-delay S     Seconds between seed retries, 1-60. Default: 5
   --interval S             Polling interval in seconds. Default: 15
   --trigger-failure-threshold N
                            Failed health checks before the primary is marked unhealthy,
@@ -113,6 +120,10 @@ Environment (same names as the flags):
   REPLICA_TIMEOUT      Default: 300
   SWEEP_WAIT           Default: 600
   DRILL_SKU_QUANTITY   Inventory quantity seeded for the drill SKU. Default: 100000
+  DRILL_SEED_RETRIES   Seed POST retries on transient failures, 0-10. Default: 3
+  DRILL_SEED_RETRY_DELAY
+                       Seconds between seed retries, 1-60. Default: 5
+  DRILL_LOG            Log file path. Default: data/fail-over-drill.log
 
 Reads the deployed values from `tofu -chdir=terraform/env/dev output -raw`.
 EOF
@@ -120,6 +131,26 @@ EOF
 
 die() { echo "error: $*" >&2; exit 1; }
 warn() { echo "warning: $*" >&2; }
+
+# log_detail MESSAGE: appends a timestamped failure detail line to $LOG_FILE.
+# Best effort: a logging error is warned about and never aborts the drill. Writes
+# nothing in --dry-run.
+log_detail() {
+  (( DRY_RUN )) && return 0
+  local ts line msg
+  # Portable ISO-8601 timestamp (date -Is is GNU-only).
+  ts="$(date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || true)"
+  # One entry per line: API bodies may contain newlines, so flatten them.
+  msg="${*//$'\n'/ }"
+  line="${ts:-?}   detail $msg"
+  if ! { mkdir -p "$(dirname "$LOG_FILE")" && printf '%s\n' "$line" >> "$LOG_FILE"; } 2>/dev/null; then
+    warn "could not append failure detail to $LOG_FILE"
+  fi
+  return 0
+}
+
+# warn_logged MESSAGE: warns on the console and records the same text in the log.
+warn_logged() { warn "$@"; log_detail "$@"; }
 
 # jq is optional. When it is on PATH, Route 53 JSON is piped through it; otherwise
 # the same field is read with the CLI's --query/--output text form.
@@ -135,6 +166,8 @@ while [[ $# -gt 0 ]]; do
     --yes) ASSUME_YES=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --orders) require_value "$1" "${2:-}"; ORDERS="$2"; shift 2 ;;
+    --seed-retries) require_value "$1" "${2:-}"; SEED_RETRIES="$2"; shift 2 ;;
+    --seed-retry-delay) require_value "$1" "${2:-}"; SEED_RETRY_DELAY="$2"; shift 2 ;;
     --interval) require_value "$1" "${2:-}"; POLL_INTERVAL="$2"; shift 2 ;;
     --trigger-failure-threshold) require_value "$1" "${2:-}"; TRIGGER_FAILURE_THRESHOLD="$2"; shift 2 ;;
     --failover-timeout) require_value "$1" "${2:-}"; FAILOVER_TIMEOUT="$2"; shift 2 ;;
@@ -160,6 +193,8 @@ is_pos_int "$FAILOVER_TIMEOUT" || die "FAILOVER_TIMEOUT must be a positive whole
 is_pos_int "$REPLICA_TIMEOUT" || die "REPLICA_TIMEOUT must be a positive whole number"
 is_pos_int "$SWEEP_WAIT" || die "SWEEP_WAIT must be a positive whole number"
 is_pos_int "$DRILL_SKU_QUANTITY" || die "DRILL_SKU_QUANTITY must be a positive whole number"
+[[ "$SEED_RETRIES" =~ ^(0|[1-9]|10)$ ]] || die "SEED_RETRIES (--seed-retries / DRILL_SEED_RETRIES) must be a whole number from 0 to 10 (got '$SEED_RETRIES')"
+[[ "$SEED_RETRY_DELAY" =~ ^([1-9]|[1-5][0-9]|60)$ ]] || die "SEED_RETRY_DELAY (--seed-retry-delay / DRILL_SEED_RETRY_DELAY) must be a whole number from 1 to 60 (got '$SEED_RETRY_DELAY')"
 [[ "$SKU" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || die "SKU must be 1-64 characters: letters, digits, '.', '_', '-'"
 [[ "$TRIGGER_PATH" =~ ^/[A-Za-z0-9._~/-]*$ ]] || die "TRIGGER_PATH must start with / and contain only URL path characters (got '$TRIGGER_PATH')"
 
@@ -304,7 +339,7 @@ hc_read() {
       --query "HealthCheck.HealthCheckConfig.$field" --output text 2>"$err")" || rc=$?
   fi
   if (( rc != 0 )); then
-    warn "could not read $field of health check $HEALTH_CHECK_ID: $(<"$err")"
+    warn_logged "could not read $field of health check $HEALTH_CHECK_ID: $(<"$err")"
     rm -f "$err"
     return 1
   fi
@@ -327,7 +362,7 @@ hc_set() {
   aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" \
     --resource-path "$path" --failure-threshold "$threshold" >/dev/null 2>"$err" || rc=$?
   if (( rc != 0 )); then
-    warn "could not $action health check $HEALTH_CHECK_ID: $(<"$err")"
+    warn_logged "could not $action health check $HEALTH_CHECK_ID: $(<"$err")"
     rm -f "$err"
     return 1
   fi
@@ -335,12 +370,12 @@ hc_set() {
 
   hc_read ResourcePath || return 1
   if [[ "$HC_VALUE" != "$path" ]]; then
-    warn "health check $HEALTH_CHECK_ID ResourcePath is '${HC_VALUE:-<empty>}' after update, expected '$path'"
+    warn_logged "health check $HEALTH_CHECK_ID ResourcePath is '${HC_VALUE:-<empty>}' after update, expected '$path'"
     return 1
   fi
   hc_read FailureThreshold || return 1
   if [[ "$HC_VALUE" != "$threshold" ]]; then
-    warn "health check $HEALTH_CHECK_ID FailureThreshold is '${HC_VALUE:-<empty>}' after update, expected '$threshold'"
+    warn_logged "health check $HEALTH_CHECK_ID FailureThreshold is '${HC_VALUE:-<empty>}' after update, expected '$threshold'"
     return 1
   fi
   return 0
@@ -483,11 +518,22 @@ phase_ensure_sku() {
   return "$rc"
 }
 
+# seed_retryable: succeeds when the last http_request result is a transient seed
+# failure: 429, 5xx gateway/server errors, or 409 insufficient_stock (a stale
+# replica during failover). 400/403/404 and 409 order_id_conflict are permanent.
+seed_retryable() {
+  case "$HTTP_STATUS" in
+    429|500|502|503|504) return 0 ;;
+    409) [[ "$(json_field error <<< "$HTTP_BODY" 2>/dev/null)" == "insufficient_stock" ]] ;;
+    *) return 1 ;;
+  esac
+}
+
 # seed_batch stamps every order id with DRILL_EPOCH. prefix is either "" for the
 # primary batch (drill-<epoch>-NN) or "s-" for the secondary batch.
 seed_batch() {
   local endpoint="$1" prefix="$2" track="$3"
-  local i id payload
+  local i id payload attempt
   local url="$endpoint/checkout"
 
   for (( i = 1; i <= ORDERS; i++ )); do
@@ -499,9 +545,17 @@ seed_batch() {
       continue
     fi
 
+    attempt=0
     http_request POST "$url" "$payload"
+    while [[ "$HTTP_STATUS" != "201" ]] && (( attempt < SEED_RETRIES )) && seed_retryable; do
+      attempt=$(( attempt + 1 ))
+      echo "    retrying $id in ${SEED_RETRY_DELAY}s (attempt $attempt/$SEED_RETRIES, last HTTP $HTTP_STATUS: $HTTP_BODY)"
+      sleep "$SEED_RETRY_DELAY"
+      http_request POST "$url" "$payload"
+    done
     if [[ "$HTTP_STATUS" != "201" ]]; then
       warn "POST $url for $id returned HTTP $HTTP_STATUS: $HTTP_BODY"
+      log_detail "seed POST $url for $id failed: HTTP $HTTP_STATUS after $attempt of $SEED_RETRIES retries: $HTTP_BODY"
       return 1
     fi
     ALL_ORDER_IDS+=("$id")
@@ -570,7 +624,7 @@ EOF
       return 0
     fi
     if (( SECONDS >= deadline )); then
-      warn "failover timed out after ${FAILOVER_TIMEOUT}s (last HTTP $HTTP_STATUS region=${region:-unknown})"
+      warn_logged "failover timed out after ${FAILOVER_TIMEOUT}s (last HTTP $HTTP_STATUS region=${region:-unknown}, expected $SECONDARY_REGION)"
       return 1
     fi
     sleep "$POLL_INTERVAL"
@@ -620,10 +674,10 @@ phase_integrity() {
         # sku/quantity are fixed at write time, so a mismatch will not converge:
         # fail this order now instead of polling until REPLICA_TIMEOUT.
         if [[ "$p_sku" != "$SKU" || "$s_sku" != "$SKU" ]]; then
-          warn "$id: FAIL sku mismatch (primary=$p_sku secondary=$s_sku expected=$SKU)"
+          warn_logged "$id: FAIL sku mismatch (primary=$p_sku secondary=$s_sku expected=$SKU)"
           return 1
         elif [[ "$p_qty" != "1" || "$s_qty" != "1" ]]; then
-          warn "$id: FAIL quantity mismatch (primary=$p_qty secondary=$s_qty expected=1)"
+          warn_logged "$id: FAIL quantity mismatch (primary=$p_qty secondary=$s_qty expected=1)"
           return 1
         elif [[ "$p_status" != "$s_status" ]]; then
           echo "    $id: waiting for status to converge (primary=$p_status secondary=$s_status)"
@@ -638,7 +692,7 @@ phase_integrity() {
       fi
 
       if (( SECONDS >= deadline )); then
-        warn "$id did not replicate to both regions within ${REPLICA_TIMEOUT}s"
+        warn_logged "$id did not replicate to both regions within ${REPLICA_TIMEOUT}s (primary=$p_state secondary=$s_state)"
         return 1
       fi
       sleep "$POLL_INTERVAL"
@@ -692,38 +746,38 @@ phase_idempotency() {
 
   http_request GET "$inventory_url"
   if [[ "$HTTP_STATUS" != "200" ]]; then
-    warn "GET $inventory_url returned HTTP $HTTP_STATUS: $HTTP_BODY"
+    warn_logged "GET $inventory_url returned HTTP $HTTP_STATUS: $HTTP_BODY"
     return 1
   fi
   before="$(json_field quantity <<< "$HTTP_BODY")"
 
   http_request POST "$checkout_url" "$replay"
   if [[ "$HTTP_STATUS" != "200" ]]; then
-    warn "replaying $id returned HTTP $HTTP_STATUS (expected 200): $HTTP_BODY"
+    warn_logged "replaying $id returned HTTP $HTTP_STATUS (expected 200): $HTTP_BODY"
     return 1
   fi
   echo "    replay of $id returned HTTP 200"
 
   http_request GET "$inventory_url"
   if [[ "$HTTP_STATUS" != "200" ]]; then
-    warn "GET $inventory_url after replay returned HTTP $HTTP_STATUS: $HTTP_BODY"
+    warn_logged "GET $inventory_url after replay returned HTTP $HTTP_STATUS: $HTTP_BODY"
     return 1
   fi
   after="$(json_field quantity <<< "$HTTP_BODY")"
   if [[ "$before" != "$after" ]]; then
-    warn "inventory changed on replay ($before -> $after)"
+    warn_logged "inventory changed on replay ($before -> $after)"
     return 1
   fi
   echo "    inventory for $SKU unchanged ($after)"
 
   http_request POST "$checkout_url" "$conflict"
   if [[ "$HTTP_STATUS" != "409" ]]; then
-    warn "conflicting replay of $id returned HTTP $HTTP_STATUS (expected 409): $HTTP_BODY"
+    warn_logged "conflicting replay of $id returned HTTP $HTTP_STATUS (expected 409): $HTTP_BODY"
     return 1
   fi
   code="$(json_field error <<< "$HTTP_BODY")"
   if [[ "$code" != "order_id_conflict" ]]; then
-    warn "conflicting replay returned 409 but code=$code (expected order_id_conflict)"
+    warn_logged "conflicting replay returned 409 but code=$code (expected order_id_conflict)"
     return 1
   fi
   echo "    conflicting replay returned 409 $code"
@@ -771,7 +825,7 @@ phase_failback() {
       return 0
     fi
     if (( SECONDS >= deadline )); then
-      warn "failback timed out after ${FAILOVER_TIMEOUT}s (last HTTP $HTTP_STATUS region=${region:-unknown})"
+      warn_logged "failback timed out after ${FAILOVER_TIMEOUT}s (last HTTP $HTTP_STATUS region=${region:-unknown}, expected $PRIMARY_REGION)"
       return 1
     fi
     sleep "$POLL_INTERVAL"
@@ -793,18 +847,21 @@ phase_sweeper() {
   fi
 
   local deadline=$(( SECONDS + SWEEP_WAIT ))
-  local idx id resp state status
+  local idx id resp state status pending
   while true; do
     local all_done=1
+    pending=""  # orders still unfulfilled on this pass, for the timeout detail
     for idx in "${!ALL_ORDER_IDS[@]}"; do
       id="${ALL_ORDER_IDS[$idx]}"
       if ! resp="$(fetch_order "$SECONDARY_REGION" "$id")"; then
+        pending+=" $id=fetch-failed"
         all_done=0
         continue
       fi
       IFS=$'\t' read -r state _ _ _ status <<< "$(order_state <<< "$resp")"
       if [[ "$state" != "PRESENT" || "$status" != "fulfilled" ]]; then
         echo "    $id: ${status:-$state}"
+        pending+=" $id=${status:-$state}"
         all_done=0
       fi
     done
@@ -814,6 +871,7 @@ phase_sweeper() {
     fi
     if (( SECONDS >= deadline )); then
       warn "sweeper did not fulfil every order within ${SWEEP_WAIT}s"
+      log_detail "sweeper timed out after ${SWEEP_WAIT}s in $SECONDARY_REGION; not fulfilled:$pending"
       return 1
     fi
     sleep "$POLL_INTERVAL"
@@ -840,18 +898,23 @@ print_summary() {
 append_log() {
   local overall="$1"
   (( DRY_RUN )) && return 0
-  mkdir -p "$DATA_DIR"
   local ts i
   # Portable ISO-8601 timestamp (date -Is is GNU-only; BSD/macOS date rejects it).
   ts="$(date '+%Y-%m-%dT%H:%M:%S%z')"
-  {
-    printf '%s drill summary: overall=%s failover=%s failback=%s max_replication_lag=%s mean_replication_lag=%s orders=%s sku=%s\n' \
-      "$ts" "$overall" "$(fmt_secs "$FAILOVER_SECONDS")" "$(fmt_secs "$FAILBACK_SECONDS")" \
-      "$(fmt_secs "$MAX_REPL_LAG")" "$(fmt_secs "$MEAN_REPL_LAG")" "$ORDERS" "$SKU"
-    for i in "${!PHASE_NAMES[@]}"; do
-      printf '%s   phase %-18s %s\n' "$ts" "${PHASE_NAMES[$i]}" "${PHASE_RESULTS[$i]}"
-    done
-  } >> "$LOG_FILE"
+  # A logging error is warned about; it must not change the drill's exit path.
+  if ! {
+    mkdir -p "$(dirname "$LOG_FILE")" && {
+      printf '%s drill summary: overall=%s failover=%s failback=%s max_replication_lag=%s mean_replication_lag=%s orders=%s sku=%s\n' \
+        "$ts" "$overall" "$(fmt_secs "$FAILOVER_SECONDS")" "$(fmt_secs "$FAILBACK_SECONDS")" \
+        "$(fmt_secs "$MAX_REPL_LAG")" "$(fmt_secs "$MEAN_REPL_LAG")" "$ORDERS" "$SKU"
+      for i in "${!PHASE_NAMES[@]}"; do
+        printf '%s   phase %-18s %s\n' "$ts" "${PHASE_NAMES[$i]}" "${PHASE_RESULTS[$i]}"
+      done
+    } >> "$LOG_FILE"
+  } 2>/dev/null; then
+    warn "could not append the drill summary to $LOG_FILE"
+    return 0
+  fi
   echo "Summary appended to $LOG_FILE"
 }
 
@@ -879,7 +942,7 @@ cleanup() {
   if (( HEALTH_CHECK_TRIGGERED_BY_US )) && (( ! FAILBACK_COMPLETE )); then
     local manual="aws route53 update-health-check --health-check-id $HEALTH_CHECK_ID --resource-path '$ORIGINAL_RESOURCE_PATH' --failure-threshold $ORIGINAL_FAILURE_THRESHOLD"
     if (( SKIP_FAILBACK )); then
-      warn "IMPORTANT: health check $HEALTH_CHECK_ID left pointing at $TRIGGER_PATH (--skip-failback). Restore it when you are done: $manual"
+      warn_logged "IMPORTANT: health check $HEALTH_CHECK_ID left pointing at $TRIGGER_PATH (--skip-failback). Restore it when you are done: $manual"
     else
       warn "IMPORTANT: drill did not complete failback; restoring health check $HEALTH_CHECK_ID to ResourcePath=$ORIGINAL_RESOURCE_PATH FailureThreshold=$ORIGINAL_FAILURE_THRESHOLD"
       # hc_set already warns with the CLI error or the mismatch on failure.
@@ -887,7 +950,7 @@ cleanup() {
         && hc_set "$ORIGINAL_RESOURCE_PATH" "$ORIGINAL_FAILURE_THRESHOLD" "restore"; then
         warn "health check $HEALTH_CHECK_ID restored"
       else
-        warn "IMPORTANT: health check $HEALTH_CHECK_ID MUST be restored manually: $manual"
+        warn_logged "IMPORTANT: health check $HEALTH_CHECK_ID MUST be restored manually: $manual"
       fi
     fi
   fi

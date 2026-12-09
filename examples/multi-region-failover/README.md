@@ -299,6 +299,8 @@ Run `./failover-drill.sh --help` for the full flag list.
 | `--yes` | Skip the confirmation before pointing the health check at `TRIGGER_PATH`. |
 | `--dry-run` | Print every mutation and API call; execute none. |
 | `--orders N` | Orders seeded per batch, primary and secondary. Default `3`; must be 1–50 (cost guard). |
+| `--seed-retries N` | Retries per seed POST on transient failures: HTTP 429, 500, 502, 503, 504, or 409 `insufficient_stock` (a stale replica during failover). Never retried: 400, 403, 404, 409 `order_id_conflict`. Must be 0–10. Default `3`. |
+| `--seed-retry-delay S` | Seconds between seed retries. Must be 1–60. Default `5`. |
 | `--interval S` | Polling interval in seconds. Default `15`. |
 | `--trigger-failure-threshold N` | Failed health checks before Route 53 marks the primary unhealthy during the failover. Must be 1–10. Default `1`. |
 | `--failover-timeout S` | Max wait for failover and failback. Default `600`. |
@@ -311,7 +313,7 @@ Run `./failover-drill.sh --help` for the full flag list.
 | `--no-ensure-sku` | Do not create or verify the drill SKU. |
 | `--help`, `-h` | Print usage and exit. |
 
-Environment variables use the same names as the flags: `PRIMARY_REGION`, `SECONDARY_REGION`, `ORDERS`, `SKU` (default `drill-sku`), `POLL_INTERVAL`, `FAILOVER_TIMEOUT`, `REPLICA_TIMEOUT`, `SWEEP_WAIT`, and `DRILL_SKU_QUANTITY`. `TRIGGER_PATH` (default `/failover-drill-unhealthy`) is the health check path the drill points at to fail the primary over. It must start with `/`, must not be the check's own resource path (`/healthz` in this example), and should be a path the primary API does not serve. `TRIGGER_FAILURE_THRESHOLD` (default `1`, the `--trigger-failure-threshold` flag) is the `FailureThreshold` set during the failover; it must be an integer from 1 to 10. The original threshold is restored on failback either way. A summary block from every live run is appended to `data/fail-over-drill.log`.
+Environment variables use the same names as the flags: `PRIMARY_REGION`, `SECONDARY_REGION`, `ORDERS`, `SKU` (default `drill-sku`), `POLL_INTERVAL`, `FAILOVER_TIMEOUT`, `REPLICA_TIMEOUT`, `SWEEP_WAIT`, and `DRILL_SKU_QUANTITY`. `TRIGGER_PATH` (default `/failover-drill-unhealthy`) is the health check path the drill points at to fail the primary over. It must start with `/`, must not be the check's own resource path (`/healthz` in this example), and should be a path the primary API does not serve. `TRIGGER_FAILURE_THRESHOLD` (default `1`, the `--trigger-failure-threshold` flag) is the `FailureThreshold` set during the failover; it must be an integer from 1 to 10. The original threshold is restored on failback either way. `DRILL_SEED_RETRIES` (default `3`, the `--seed-retries` flag) and `DRILL_SEED_RETRY_DELAY` (default `5`, the `--seed-retry-delay` flag) set the seed retry count (0–10) and the delay between attempts in seconds (1–60). `DRILL_LOG` overrides the log path. A summary block from every live run is appended to `data/fail-over-drill.log`. Each failing phase also appends a timestamped `detail` line with the actionable context: the seed POST status and body, the last HTTP status and region on a failover or failback timeout, the order and field on an integrity mismatch, the replayed or conflicting response on an idempotency mismatch, the unfulfilled orders on a sweeper timeout, and any health-check update or restore failure. Nothing is written to the log in `--dry-run`.
 
 ### Manual fallback
 
