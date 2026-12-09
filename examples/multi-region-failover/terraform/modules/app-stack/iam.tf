@@ -41,9 +41,13 @@ resource "aws_iam_role_policy" "logs" {
 
 # Table access, per function. No wildcard actions or resources. GSI access is
 # granted by ARN (<table>/index/<name>), not by a table-wide Query.
+#
+# Table ARNs are built from this stack's own region and account, not taken from
+# the global-data module. A Global Table replica has a region-specific ARN, so
+# the primary-region ARN would deny access in the secondary stack.
 locals {
-  orders_arn    = var.orders_table_arn
-  inventory_arn = var.inventory_table_arn
+  orders_arn    = "arn:${data.aws_partition.current.partition}:dynamodb:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:table/${var.orders_table_name}"
+  inventory_arn = "arn:${data.aws_partition.current.partition}:dynamodb:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:table/${var.inventory_table_name}"
 
   table_access = {
     # Checkout's TransactWriteItems needs UpdateItem on inventory and PutItem
