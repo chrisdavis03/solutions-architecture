@@ -10,6 +10,9 @@
 # See README.md for the example this drills.
 set -euo pipefail
 
+# Never invoke an interactive pager from this unattended script.
+export AWS_PAGER=cat
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_DIR="$SCRIPT_DIR/terraform/env/dev"
 DATA_DIR="$SCRIPT_DIR/data"
@@ -45,6 +48,7 @@ DRILL_EPOCH=""
 
 HEALTH_CHECK_DISABLED_BY_US=0
 HEALTH_CHECK_REENABLED=0
+HC_DISABLED_VALUE="" # Disabled value returned by the last set_health_check_disabled call
 
 FAILOVER_SECONDS=""
 FAILBACK_SECONDS=""
@@ -99,6 +103,10 @@ EOF
 
 die() { echo "error: $*" >&2; exit 1; }
 warn() { echo "warning: $*" >&2; }
+
+# jq is optional. When it is on PATH, Route 53 JSON is piped through it; otherwise
+# the same field is read with the CLI's --query/--output text form.
+have_jq() { command -v jq >/dev/null 2>&1; }
 
 is_pos_int() { [[ "$1" =~ ^[1-9][0-9]*$ ]]; }
 
@@ -238,11 +246,50 @@ resolve_outputs() {
   return "$rc"
 }
 
+# fetch_order prints the get-item JSON on stdout and nothing else, so it can be
+# fed straight to order_state. stderr (CLI warnings) goes to a file: it is
+# discarded on success and surfaced as a warning on failure. Returns non-zero
+# on failure; the caller should just return/continue.
 fetch_order() {
-  local region="$1" id="$2"
+  local region="$1" id="$2" json err
   local -a args=(dynamodb get-item --region "$region" --table-name "$ORDERS_TABLE" \
     --key "{\"order_id\":{\"S\":\"$id\"}}" --consistent-read --output json)
-  aws "${args[@]}"
+  err="$(mktemp)"
+  if ! json="$(aws "${args[@]}" 2>"$err")"; then
+    warn "get-item $id in $region failed: $(<"$err")"
+    rm -f "$err"
+    return 1
+  fi
+  rm -f "$err"
+  printf '%s\n' "$json"
+}
+
+# set_health_check_disabled FLAG ACTION: runs update-health-check with FLAG
+# (--disabled or --no-disabled). The full CLI JSON never reaches the terminal:
+# with jq it is piped through jq, without jq --query extracts the field. On
+# success the new value ("true"/"false") is left in HC_DISABLED_VALUE and 0 is
+# returned. On failure a warning with the captured stderr is printed and 1 is
+# returned; the caller decides whether that is fatal.
+set_health_check_disabled() {
+  local flag="$1" action="$2" err value msg rc=0
+  err="$(mktemp)"
+  if have_jq; then
+    value="$(aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" "$flag" 2>"$err" \
+      | jq -r '.HealthCheck.HealthCheckConfig.Disabled')" || rc=$?
+  else
+    value="$(aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" "$flag" \
+      --query 'HealthCheck.HealthCheckConfig.Disabled' --output text 2>"$err")" || rc=$?
+  fi
+  if (( rc != 0 )); then
+    msg="$(<"$err")"
+    rm -f "$err"
+    warn "could not $action health check $HEALTH_CHECK_ID${msg:+: $msg}"
+    return 1
+  fi
+  rm -f "$err"
+  # jq prints true/false, the CLI text form prints True/False: normalise.
+  HC_DISABLED_VALUE="$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]')"
+  return 0
 }
 
 fmt_secs() {
@@ -277,24 +324,43 @@ phase_preflight() {
   # Read-only: confirm the health check exists and is currently enabled. If it
   # is already disabled, traffic is already pinned to the secondary and a drill
   # would be meaningless, so refuse to start.
-  local hc_disabled hc_err
+  local hc_disabled hc_err rc_read=0
   if (( DRY_RUN )); then
-    print_cmd aws route53 get-health-check --health-check-id "$HEALTH_CHECK_ID" \
-      --query 'HealthCheck.HealthCheckConfig.Disabled' --output text
+    if have_jq; then
+      echo "[dry-run] aws route53 get-health-check --health-check-id $HEALTH_CHECK_ID | jq -r '.HealthCheck.HealthCheckConfig.Disabled'"
+    else
+      print_cmd aws route53 get-health-check --health-check-id "$HEALTH_CHECK_ID" \
+        --query 'HealthCheck.HealthCheckConfig.Disabled' --output text
+    fi
   else
     hc_err="$(mktemp)"
-    if ! hc_disabled="$(aws route53 get-health-check --health-check-id "$HEALTH_CHECK_ID" \
-        --query 'HealthCheck.HealthCheckConfig.Disabled' --output text 2>"$hc_err")"; then
+    if have_jq; then
+      hc_disabled="$(aws route53 get-health-check --health-check-id "$HEALTH_CHECK_ID" 2>"$hc_err" \
+        | jq -r '.HealthCheck.HealthCheckConfig.Disabled')" || rc_read=$?
+    else
+      hc_disabled="$(aws route53 get-health-check --health-check-id "$HEALTH_CHECK_ID" \
+        --query 'HealthCheck.HealthCheckConfig.Disabled' --output text 2>"$hc_err")" || rc_read=$?
+    fi
+    if (( rc_read != 0 )); then
       warn "could not read health check $HEALTH_CHECK_ID: $(<"$hc_err")"
       rm -f "$hc_err"
       return 1
     fi
     rm -f "$hc_err"
-    if [[ "$hc_disabled" == "True" ]]; then
-      warn "health check is already disabled; re-enable it or traffic is already failed over"
-      return 1
-    fi
-    echo "    health check $HEALTH_CHECK_ID disabled=${hc_disabled:-False}"
+    # jq prints true/false, the CLI text form prints True/False: normalise.
+    hc_disabled="$(printf '%s' "$hc_disabled" | tr '[:upper:]' '[:lower:]')"
+    case "$hc_disabled" in
+      true)
+        warn "health check is already disabled; re-enable it or traffic is already failed over"
+        return 1
+        ;;
+      false) ;;
+      *)
+        warn "unexpected Disabled value for health check $HEALTH_CHECK_ID: '${hc_disabled:-<empty>}'"
+        return 1
+        ;;
+    esac
+    echo "    health check $HEALTH_CHECK_ID disabled=$hc_disabled"
   fi
 
   local url
@@ -327,7 +393,8 @@ phase_ensure_sku() {
 
   local err rc=0
   err="$(mktemp)"
-  if aws "${args[@]}" 2>"$err"; then
+  # stdout is discarded: put-item prints nothing we need, and it must not reach the terminal.
+  if aws "${args[@]}" >/dev/null 2>"$err"; then
     echo "    created $SKU with quantity $DRILL_SKU_QUANTITY"
   else
     local msg
@@ -401,9 +468,7 @@ EOF
     fi
   fi
 
-  local -a args=(route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --disabled)
-  if ! aws "${args[@]}"; then
-    warn "could not disable health check $HEALTH_CHECK_ID"
+  if ! set_health_check_disabled --disabled "disable"; then
     return 1
   fi
   HEALTH_CHECK_DISABLED_BY_US=1
@@ -411,7 +476,7 @@ EOF
   local start region deadline
   start="$(now_epoch)"
   deadline=$(( SECONDS + FAILOVER_TIMEOUT ))
-  echo "    disabled $HEALTH_CHECK_ID; polling https://$CHECKOUT_FQDN/healthz"
+  echo "    health check $HEALTH_CHECK_ID disabled: $HC_DISABLED_VALUE; polling https://$CHECKOUT_FQDN/healthz"
   while true; do
     http_request GET "https://$CHECKOUT_FQDN/healthz"
     region=""
@@ -462,12 +527,10 @@ phase_integrity() {
     local deadline=$(( SECONDS + REPLICA_TIMEOUT ))
     lag=""
     while true; do
-      if ! p_resp="$(fetch_order "$PRIMARY_REGION" "$id" 2>&1)"; then
-        warn "get-item $id in $PRIMARY_REGION failed: $p_resp"
+      if ! p_resp="$(fetch_order "$PRIMARY_REGION" "$id")"; then
         return 1
       fi
-      if ! s_resp="$(fetch_order "$SECONDARY_REGION" "$id" 2>&1)"; then
-        warn "get-item $id in $SECONDARY_REGION failed: $s_resp"
+      if ! s_resp="$(fetch_order "$SECONDARY_REGION" "$id")"; then
         return 1
       fi
       IFS=$'\t' read -r p_state p_id p_sku p_qty p_status <<< "$(order_state <<< "$p_resp")"
@@ -603,9 +666,7 @@ phase_failback() {
     read -r _ || true
   fi
 
-  local -a args=(route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --no-disabled)
-  if ! aws "${args[@]}"; then
-    warn "could not re-enable health check $HEALTH_CHECK_ID"
+  if ! set_health_check_disabled --no-disabled "re-enable"; then
     return 1
   fi
   HEALTH_CHECK_REENABLED=1
@@ -613,7 +674,7 @@ phase_failback() {
   local start region deadline
   start="$(now_epoch)"
   deadline=$(( SECONDS + FAILOVER_TIMEOUT ))
-  echo "    enabled $HEALTH_CHECK_ID; polling https://$CHECKOUT_FQDN/healthz"
+  echo "    health check $HEALTH_CHECK_ID enabled: disabled=$HC_DISABLED_VALUE; polling https://$CHECKOUT_FQDN/healthz"
   while true; do
     http_request GET "https://$CHECKOUT_FQDN/healthz"
     region=""
@@ -654,8 +715,7 @@ phase_sweeper() {
     local all_done=1
     for idx in "${!ALL_ORDER_IDS[@]}"; do
       id="${ALL_ORDER_IDS[$idx]}"
-      if ! resp="$(fetch_order "$SECONDARY_REGION" "$id" 2>&1)"; then
-        warn "get-item $id in $SECONDARY_REGION failed: $resp"
+      if ! resp="$(fetch_order "$SECONDARY_REGION" "$id")"; then
         all_done=0
         continue
       fi
@@ -738,10 +798,11 @@ cleanup() {
       warn "health check $HEALTH_CHECK_ID left disabled (--skip-failback)"
     else
       warn "drill did not complete failback; re-enabling Route 53 health check $HEALTH_CHECK_ID"
-      if [[ -n "$HEALTH_CHECK_ID" ]] && aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --no-disabled; then
+      # set_health_check_disabled already warns with the CLI error on failure.
+      if [[ -n "$HEALTH_CHECK_ID" ]] && set_health_check_disabled --no-disabled "re-enable"; then
         warn "health check $HEALTH_CHECK_ID re-enabled"
       else
-        warn "could not re-enable health check $HEALTH_CHECK_ID; re-enable it manually"
+        warn "health check $HEALTH_CHECK_ID must be re-enabled manually"
       fi
     fi
   fi

@@ -201,6 +201,10 @@ If this fails with a certificate error or `403`, the custom domain is not wired 
 
 The dry run still resolves outputs, but it mutates nothing and only prints the regional `/healthz` checks (read-only; no calls). Without `--yes` the script prints the target and waits for you to type `yes` before it disables the health check.
 
+The script sets `AWS_PAGER=cat` at startup and captures the output of every `aws` call, so the AWS CLI never starts a pager (`less`) and you never have to press `q`. If you run `aws` commands from this README by hand and the CLI pages its output, either set `AWS_PAGER=cat` for the shell or add `--no-cli-pager` to the command. `--no-cli-pager` is not available in every CLI version, so the script does not depend on it.
+
+`jq` is optional. When it is on `PATH`, the script pipes the Route 53 health-check JSON through `jq` to read the `Disabled` field. When it is not, the script falls back to `--query 'HealthCheck.HealthCheckConfig.Disabled' --output text`. Either way the full JSON stays off the terminal. Python 3 still parses the API JSON for the endpoint checks. The manual commands below use the `--query` form, so they work without `jq`.
+
 ### What each phase proves
 
 | Phase | What it does | What it proves |
@@ -208,7 +212,7 @@ The dry run still resolves outputs, but it mutates nothing and only prints the r
 | `preflight` | Checks `tofu`, `aws`, `curl`, `python3` on `PATH`; reads the six outputs; `GET`s both regional `/healthz`. | The example is applied and both regions are healthy before you start. |
 | `ensure-sku` | Creates `drill-sku` at `DRILL_SKU_QUANTITY` (100000) **only if it does not exist**; leaves an existing quantity alone. | The drill has stock and never touches a real SKU. |
 | `seed-primary` | `POST`s `--orders` (default 3) checkouts to the primary execute-api endpoint (`drill-<epoch>-NN`). | The primary accepts writes right before the flap, and gives the integrity phase orders written on the primary. |
-| `failover` | `aws route53 update-health-check --disabled` (disables the check), then polls `https://$CHECKOUT_FQDN/healthz` until `region` is the secondary. | The failover records move traffic, and reports how long it took. |
+| `failover` | `aws route53 update-health-check --disabled` (disables the check; output through `jq` when installed, else `--query`), then polls `https://$CHECKOUT_FQDN/healthz` until `region` is the secondary. | The failover records move traffic, and reports how long it took. |
 | `seed-secondary` | `POST`s another `--orders` to the secondary execute-api endpoint (`drill-<epoch>-s-NN`). | The standby accepts writes directly while it is serving. |
 | `integrity` | Reads every drill order from both regions with `--consistent-read`, waits until both copies agree on `sku`/`quantity`/`status`, and measures per-order replication lag. | Writes reached both replicas; the lag is an empirical RPO. |
 | `idempotency` | Replays the first primary order unchanged (expects 200 and no inventory movement), then replays it with a different quantity (expects 409 `order_id_conflict`). | Replay is a no-op and a conflicting reuse of an `order_id` is rejected. |
@@ -310,8 +314,10 @@ export HEALTH_CHECK_ID=$(tofu -chdir=terraform/env/dev output -raw primary_healt
 export SECONDARY_REGION=${SECONDARY_REGION:-us-west-2}
 
 # Disable the check: Route 53 now treats the primary as unhealthy.
-aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --disabled
-aws route53 get-health-check-status --health-check-id "$HEALTH_CHECK_ID"
+# --no-cli-pager stops the CLI from opening less; on older CLI versions use AWS_PAGER=cat instead.
+aws --no-cli-pager route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --disabled \
+  --query 'HealthCheck.HealthCheckConfig.Disabled' --output text
+aws --no-cli-pager route53 get-health-check-status --health-check-id "$HEALTH_CHECK_ID"
 
 # Watch the checkout hostname until the secondary answers.
 while true; do
@@ -323,7 +329,8 @@ while true; do
 done
 
 # Fail back when done.
-aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --no-disabled
+aws --no-cli-pager route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --no-disabled \
+  --query 'HealthCheck.HealthCheckConfig.Disabled' --output text
 ```
 
 > An earlier version of this drill pointed the check at a `/broken` path (`aws route53 update-health-check --resource-path /broken`). That still works but is **superseded** by `failover-drill.sh`: disabling the check does not depend on a handler path that might change, and it is one flag to undo. Use the script unless you specifically need the manual steps.
@@ -361,7 +368,8 @@ export CHECKOUT_FQDN=$(tofu -chdir=terraform/env/dev output -raw checkout_fqdn)
 export HEALTH_CHECK_ID=$(tofu -chdir=terraform/env/dev output -raw primary_health_check_id)
 export PRIMARY_REGION=${PRIMARY_REGION:-us-east-1}
 
-aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --no-disabled
+aws --no-cli-pager route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --no-disabled \
+  --query 'HealthCheck.HealthCheckConfig.Disabled' --output text
 
 while true; do
   region=$(curl -sS "https://$CHECKOUT_FQDN/healthz" \

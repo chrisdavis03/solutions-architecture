@@ -72,9 +72,11 @@ One run does the whole sequence:
 8. **failback** — re-enables the check (`--no-disabled`) and polls until the primary answers.
 9. **sweeper** — waits until every drill order is `fulfilled` in the secondary.
 
-The script needs `aws`, `tofu`, `curl`, and `python3`; it does not use `jq`. It appends a summary block to `data/fail-over-drill.log`. If a run fails after disabling the check and before failback finishes, its exit trap re-enables the check, so traffic does not stay pinned to the secondary. `--skip-failback` is the deliberate exception: it leaves the check disabled for inspection, and you must re-enable it yourself.
+The script needs `aws`, `tofu`, `curl`, and `python3`. `jq` is optional: when it is on `PATH` the script pipes the Route 53 health-check JSON through it to read the `Disabled` field; otherwise it falls back to `--query 'HealthCheck.HealthCheckConfig.Disabled' --output text`. Either way the full JSON stays off the terminal. It appends a summary block to `data/fail-over-drill.log`. If a run fails after disabling the check and before failback finishes, its exit trap re-enables the check, so traffic does not stay pinned to the secondary. `--skip-failback` is the deliberate exception: it leaves the check disabled for inspection, and you must re-enable it yourself.
 
 Run `./failover-drill.sh --help` for every flag (`--orders`, `--interval`, `--failover-timeout`, `--replica-timeout`, `--sweep-wait`, `--skip-integrity`, `--skip-sweeper`, `--no-ensure-sku`, and the rest).
+
+The script sets `AWS_PAGER=cat` and captures every `aws` call, so it never opens a pager. When you run the `aws` commands below by hand, the CLI may page its JSON output in `less`; either `export AWS_PAGER=cat` in your shell or add `--no-cli-pager` to each command. `--no-cli-pager` is not in every CLI version, so the script itself uses `AWS_PAGER=cat`. The manual commands below use `--query 'HealthCheck.HealthCheckConfig.Disabled' --output text` so they print one boolean and work without `jq`; if you have `jq`, you can pipe `aws route53 get-health-check ...` to `jq '.HealthCheck.HealthCheckConfig.Disabled'` instead.
 
 ### Manual fallback
 
@@ -83,8 +85,10 @@ If the script cannot run — for example an IAM principal that may not disable t
 ```bash
 export HEALTH_CHECK_ID=$(tofu -chdir=terraform/env/dev output -raw primary_health_check_id)
 
-# Route 53 now treats the primary as unhealthy.
-aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --disabled
+# Route 53 now treats the primary as unhealthy. Manual use only: add --no-cli-pager
+# (or export AWS_PAGER=cat) so the CLI does not open less.
+aws --no-cli-pager route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --disabled \
+  --query 'HealthCheck.HealthCheckConfig.Disabled' --output text
 
 # Wait for the secondary to answer on the public hostname.
 while true; do
@@ -104,7 +108,8 @@ curl -sS -X POST "$SECONDARY_ENDPOINT/checkout" \
   -H 'content-type: application/json' \
   -d '{"sku":"widget","quantity":1,"order_id":"drill-1"}'
 
-aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --no-disabled
+aws --no-cli-pager route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --no-disabled \
+  --query 'HealthCheck.HealthCheckConfig.Disabled' --output text
 ```
 
 ## Throttle alternative (secondary)
