@@ -4,13 +4,28 @@
 #
 # `tofu destroy` removes only the health check and failover records this stack
 # owns. The hosted zone and any other records in it are left in place.
+#
+# The precondition on checkout_hostname lives here because this lookup is
+# always evaluated, even with enable_traffic and enable_custom_domain false.
+# Cross-variable validation blocks need Terraform 1.9+, and this root allows 1.6.
 data "aws_route53_zone" "this" {
   name         = var.domain_name
   private_zone = false
+
+  lifecycle {
+    precondition {
+      condition = (
+        var.checkout_hostname == "" ||
+        lower(trimsuffix(var.checkout_hostname, ".")) == lower(var.domain_name) ||
+        endswith(lower(trimsuffix(var.checkout_hostname, ".")), ".${lower(var.domain_name)}")
+      )
+      error_message = "checkout_hostname must be empty, equal to domain_name, or a subdomain of domain_name (for example checkout.${var.domain_name})."
+    }
+  }
 }
 
 locals {
-  checkout_fqdn = "checkout.${var.domain_name}"
+  checkout_fqdn = lower(trimsuffix(var.checkout_hostname != "" ? var.checkout_hostname : "checkout.${var.domain_name}", "."))
   zone_id       = data.aws_route53_zone.this.zone_id
 }
 
@@ -53,7 +68,7 @@ resource "aws_route53_record" "checkout_primary" {
   name            = local.checkout_fqdn
   type            = "CNAME"
   ttl             = var.record_ttl
-  records         = [var.primary_api_hostname]
+  records         = [var.primary_record_target != "" ? var.primary_record_target : var.primary_api_hostname]
   set_identifier  = "primary-${var.primary_region}"
   health_check_id = aws_route53_health_check.primary[0].id
 
@@ -79,7 +94,7 @@ resource "aws_route53_record" "checkout_secondary" {
   name           = local.checkout_fqdn
   type           = "CNAME"
   ttl            = var.record_ttl
-  records        = [var.secondary_api_hostname]
+  records        = [var.secondary_record_target != "" ? var.secondary_record_target : var.secondary_api_hostname]
   set_identifier = "secondary-${var.secondary_region}"
 
   failover_routing_policy {
@@ -94,8 +109,10 @@ resource "aws_route53_record" "checkout_secondary" {
   }
 }
 
-# Not built in this example. Clients connecting to checkout.<domain> will see a
-# TLS certificate mismatch, because execute-api only presents its own
-# certificate for the default hostname. Serving checkout.<domain> properly needs
-# a regional custom domain in each region. Treat that as the next step before
-# any real client uses this host.
+# Custom domain (built when enable_custom_domain is true). Each app stack creates
+# an API Gateway regional custom domain for checkout_fqdn with the certificate
+# from acm.tf in its own region, and a $default API mapping. Once the failover
+# records point at those custom domain targets (primary_record_target and
+# secondary_record_target), clients see a valid certificate for the checkout
+# hostname. The health check still uses the raw execute-api hostname, which
+# needs no custom domain.
