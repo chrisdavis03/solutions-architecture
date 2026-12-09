@@ -3,9 +3,10 @@
 # region, verify cross-region order replication, exercise idempotency, fail
 # back, and wait for the sweeper to fulfil the drill orders.
 #
-# This script mutates live AWS resources: it disables and re-enables the Route 53
-# health check and writes drill orders/inventory into the live tables. Run it
-# against a deployed environment you are allowed to disturb.
+# This script mutates live AWS resources: it points the Route 53 health check at a
+# failing path (and restores its settings afterwards) and writes drill
+# orders/inventory into the live tables. Run it against a deployed environment
+# you are allowed to disturb.
 #
 # See README.md for the example this drills.
 set -euo pipefail
@@ -24,6 +25,9 @@ SECONDARY_REGION="${SECONDARY_REGION:-us-west-2}"
 ORDERS="${ORDERS:-3}"
 MAX_ORDERS=50 # cost guard: each order is a checkout plus replicated reads and writes
 SKU="${SKU:-drill-sku}"
+# Path the health check is pointed at to make the primary report unhealthy. The
+# primary API returns 404 here, which Route 53 counts as a failed check.
+TRIGGER_PATH="${TRIGGER_PATH:-/failover-drill-unhealthy}"
 POLL_INTERVAL="${POLL_INTERVAL:-15}"
 FAILOVER_TIMEOUT="${FAILOVER_TIMEOUT:-600}"
 REPLICA_TIMEOUT="${REPLICA_TIMEOUT:-300}"
@@ -46,9 +50,11 @@ SECONDARY_API=""
 HEALTH_CHECK_ID=""
 DRILL_EPOCH=""
 
-HEALTH_CHECK_DISABLED_BY_US=0
-HEALTH_CHECK_REENABLED=0
-HC_DISABLED_VALUE="" # Disabled value returned by the last set_health_check_disabled call
+HEALTH_CHECK_TRIGGERED_BY_US=0  # set before this run changes the check's path/threshold
+FAILBACK_COMPLETE=0             # set once the primary serves again after failback
+ORIGINAL_RESOURCE_PATH=""       # recorded in preflight, restored on failback/exit
+ORIGINAL_FAILURE_THRESHOLD=""
+HC_VALUE=""                     # result of the last hc_read call
 
 FAILOVER_SECONDS=""
 FAILBACK_SECONDS=""
@@ -67,9 +73,10 @@ usage() {
 Usage: ./failover-drill.sh [options]
 
 Runs a failover drill against the deployed multi-region-failover example:
-seed orders in the primary, disable the Route 53 health check, wait for the
-secondary to serve traffic, seed more orders there, verify replication, check
-idempotency, fail back, and wait for the sweeper.
+seed orders in the primary, point the Route 53 health check at a failing path,
+wait for the secondary to serve traffic, seed more orders there, verify
+replication, check idempotency, restore the health check (fail back), and wait
+for the sweeper.
 
 Options:
   --yes                    Skip the interactive confirmation before failover.
@@ -79,8 +86,8 @@ Options:
   --failover-timeout S     Max seconds to wait for failover/failback. Default: 600
   --replica-timeout S      Max seconds to wait for each order to replicate. Default: 300
   --sweep-wait S           Max seconds to wait for the sweeper. Default: 600
-  --skip-failback          Leave traffic on the secondary (health check stays disabled).
-  --hold-before-failback   Pause for Enter before re-enabling the health check.
+  --skip-failback          Leave traffic on the secondary (health check stays on TRIGGER_PATH).
+  --hold-before-failback   Pause for Enter before restoring the health check.
   --skip-integrity         Skip the cross-region replication check.
   --skip-sweeper           Skip the sweeper wait.
   --no-ensure-sku          Do not create or verify the drill SKU inventory item.
@@ -91,6 +98,8 @@ Environment (same names as the flags):
   SECONDARY_REGION     Default: us-west-2
   ORDERS               Default: 3
   SKU                  Default: drill-sku
+  TRIGGER_PATH         Health check path used to fail the primary over. Must start with
+                       "/" and differ from the check's own ResourcePath. Default: /failover-drill-unhealthy
   POLL_INTERVAL        Default: 15
   FAILOVER_TIMEOUT     Default: 600
   REPLICA_TIMEOUT      Default: 300
@@ -141,6 +150,7 @@ is_pos_int "$REPLICA_TIMEOUT" || die "REPLICA_TIMEOUT must be a positive whole n
 is_pos_int "$SWEEP_WAIT" || die "SWEEP_WAIT must be a positive whole number"
 is_pos_int "$DRILL_SKU_QUANTITY" || die "DRILL_SKU_QUANTITY must be a positive whole number"
 [[ "$SKU" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || die "SKU must be 1-64 characters: letters, digits, '.', '_', '-'"
+[[ "$TRIGGER_PATH" =~ ^/[A-Za-z0-9._~/-]*$ ]] || die "TRIGGER_PATH must start with / and contain only URL path characters (got '$TRIGGER_PATH')"
 
 # --- small helpers -----------------------------------------------------------
 
@@ -163,6 +173,8 @@ skip_phase() {
 json_field() {
   python3 -c 'import json,sys; print(json.load(sys.stdin).get(sys.argv[1], ""))' "$1"
 }
+
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 
 # order_state reads a get-item JSON document on stdin and prints one tab
 # separated line: PRESENT <order_id> <sku> <quantity> <status>, or MISSING /
@@ -264,31 +276,62 @@ fetch_order() {
   printf '%s\n' "$json"
 }
 
-# set_health_check_disabled FLAG ACTION: runs update-health-check with FLAG
-# (--disabled or --no-disabled). The full CLI JSON never reaches the terminal:
-# with jq it is piped through jq, without jq --query extracts the field. On
-# success the new value ("true"/"false") is left in HC_DISABLED_VALUE and 0 is
-# returned. On failure a warning with the captured stderr is printed and 1 is
-# returned; the caller decides whether that is fatal.
-set_health_check_disabled() {
-  local flag="$1" action="$2" err value msg rc=0
+# hc_read FIELD: reads HealthCheck.HealthCheckConfig.FIELD of HEALTH_CHECK_ID
+# into HC_VALUE. get-health-check is the only read used: its response has the
+# settings under HealthCheckConfig, which update-health-check does not return.
+# With jq the JSON goes through jq; without it --query extracts the field. None
+# or null becomes "". Case is kept because resource paths are case-sensitive;
+# callers lowercase booleans. Returns 1 (after a warning) on failure.
+hc_read() {
+  local field="$1" err value rc=0
   err="$(mktemp)"
   if have_jq; then
-    value="$(aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" "$flag" 2>"$err" \
-      | jq -r '.HealthCheck.HealthCheckConfig.Disabled')" || rc=$?
+    value="$(aws route53 get-health-check --health-check-id "$HEALTH_CHECK_ID" 2>"$err" \
+      | jq -r ".HealthCheck.HealthCheckConfig.$field")" || rc=$?
   else
-    value="$(aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" "$flag" \
-      --query 'HealthCheck.HealthCheckConfig.Disabled' --output text 2>"$err")" || rc=$?
+    value="$(aws route53 get-health-check --health-check-id "$HEALTH_CHECK_ID" \
+      --query "HealthCheck.HealthCheckConfig.$field" --output text 2>"$err")" || rc=$?
   fi
   if (( rc != 0 )); then
-    msg="$(<"$err")"
+    warn "could not read $field of health check $HEALTH_CHECK_ID: $(<"$err")"
     rm -f "$err"
-    warn "could not $action health check $HEALTH_CHECK_ID${msg:+: $msg}"
     return 1
   fi
   rm -f "$err"
-  # jq prints true/false, the CLI text form prints True/False: normalise.
-  HC_DISABLED_VALUE="$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]')"
+  case "$value" in
+    None|null) value="" ;;
+  esac
+  HC_VALUE="$value"
+  return 0
+}
+
+# hc_set PATH THRESHOLD ACTION: sets ResourcePath and FailureThreshold on the
+# check. The update response is discarded: it has a different shape from
+# get-health-check and is never parsed for state. Success is the exit code plus
+# a get-health-check re-read confirming both values. Returns 1 after a warning
+# on any failure; the caller decides whether that is fatal.
+hc_set() {
+  local path="$1" threshold="$2" action="$3" err rc=0
+  err="$(mktemp)"
+  aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" \
+    --resource-path "$path" --failure-threshold "$threshold" >/dev/null 2>"$err" || rc=$?
+  if (( rc != 0 )); then
+    warn "could not $action health check $HEALTH_CHECK_ID: $(<"$err")"
+    rm -f "$err"
+    return 1
+  fi
+  rm -f "$err"
+
+  hc_read ResourcePath || return 1
+  if [[ "$HC_VALUE" != "$path" ]]; then
+    warn "health check $HEALTH_CHECK_ID ResourcePath is '${HC_VALUE:-<empty>}' after update, expected '$path'"
+    return 1
+  fi
+  hc_read FailureThreshold || return 1
+  if [[ "$HC_VALUE" != "$threshold" ]]; then
+    warn "health check $HEALTH_CHECK_ID FailureThreshold is '${HC_VALUE:-<empty>}' after update, expected '$threshold'"
+    return 1
+  fi
   return 0
 }
 
@@ -321,46 +364,65 @@ phase_preflight() {
   echo "    health check: $HEALTH_CHECK_ID"
   echo "    tables: orders=$ORDERS_TABLE inventory=$INVENTORY_TABLE"
 
-  # Read-only: confirm the health check exists and is currently enabled. If it
-  # is already disabled, traffic is already pinned to the secondary and a drill
-  # would be meaningless, so refuse to start.
-  local hc_disabled hc_err rc_read=0
+  # Read-only: record the check's current settings so failback restores them
+  # exactly. Refuse when the check cannot show a meaningful drill:
+  #  - Disabled=true is "always healthy" in Route 53, so it never fails over.
+  #  - Inverted=true flips the result, so the failover would not mirror reality.
+  #  - An empty ResourcePath means this is not an endpoint check the drill can drive.
   if (( DRY_RUN )); then
-    if have_jq; then
-      echo "[dry-run] aws route53 get-health-check --health-check-id $HEALTH_CHECK_ID | jq -r '.HealthCheck.HealthCheckConfig.Disabled'"
-    else
+    local f
+    for f in Disabled Inverted ResourcePath FailureThreshold; do
       print_cmd aws route53 get-health-check --health-check-id "$HEALTH_CHECK_ID" \
-        --query 'HealthCheck.HealthCheckConfig.Disabled' --output text
-    fi
+        --query "HealthCheck.HealthCheckConfig.$f" --output text
+    done
+    echo "[dry-run] (with jq on PATH the same four fields are read through jq instead)"
   else
-    hc_err="$(mktemp)"
-    if have_jq; then
-      hc_disabled="$(aws route53 get-health-check --health-check-id "$HEALTH_CHECK_ID" 2>"$hc_err" \
-        | jq -r '.HealthCheck.HealthCheckConfig.Disabled')" || rc_read=$?
-    else
-      hc_disabled="$(aws route53 get-health-check --health-check-id "$HEALTH_CHECK_ID" \
-        --query 'HealthCheck.HealthCheckConfig.Disabled' --output text 2>"$hc_err")" || rc_read=$?
-    fi
-    if (( rc_read != 0 )); then
-      warn "could not read health check $HEALTH_CHECK_ID: $(<"$hc_err")"
-      rm -f "$hc_err"
-      return 1
-    fi
-    rm -f "$hc_err"
-    # jq prints true/false, the CLI text form prints True/False: normalise.
-    hc_disabled="$(printf '%s' "$hc_disabled" | tr '[:upper:]' '[:lower:]')"
-    case "$hc_disabled" in
+    local disabled inverted
+    hc_read Disabled || return 1
+    disabled="$(lower "$HC_VALUE")"
+    hc_read Inverted || return 1
+    inverted="$(lower "$HC_VALUE")"
+    hc_read ResourcePath || return 1
+    ORIGINAL_RESOURCE_PATH="$HC_VALUE"
+    hc_read FailureThreshold || return 1
+    ORIGINAL_FAILURE_THRESHOLD="$HC_VALUE"
+
+    # An absent field (read as "") means the default, which is false.
+    case "$disabled" in
       true)
-        warn "health check is already disabled; re-enable it or traffic is already failed over"
+        warn "health check $HEALTH_CHECK_ID is disabled. Route 53 treats a disabled check as always healthy, so this cannot trigger failover. Enable it and rerun."
         return 1
         ;;
-      false) ;;
+      false|"") ;;
       *)
-        warn "unexpected Disabled value for health check $HEALTH_CHECK_ID: '${hc_disabled:-<empty>}'"
+        warn "unexpected Disabled value for health check $HEALTH_CHECK_ID: '${disabled:-<empty>}'"
         return 1
         ;;
     esac
-    echo "    health check $HEALTH_CHECK_ID disabled=$hc_disabled"
+    case "$inverted" in
+      true)
+        warn "health check $HEALTH_CHECK_ID is inverted (Inverted=true); the drill would not reflect real health. Refusing to start."
+        return 1
+        ;;
+      false|"") ;;
+      *)
+        warn "unexpected Inverted value for health check $HEALTH_CHECK_ID: '${inverted:-<empty>}'"
+        return 1
+        ;;
+    esac
+    if [[ -z "$ORIGINAL_RESOURCE_PATH" ]]; then
+      warn "health check $HEALTH_CHECK_ID has no ResourcePath; the drill needs an endpoint health check"
+      return 1
+    fi
+    if ! is_pos_int "$ORIGINAL_FAILURE_THRESHOLD"; then
+      warn "unexpected FailureThreshold for health check $HEALTH_CHECK_ID: '${ORIGINAL_FAILURE_THRESHOLD:-<empty>}'"
+      return 1
+    fi
+    if [[ "$ORIGINAL_RESOURCE_PATH" == "$TRIGGER_PATH" ]]; then
+      warn "health check $HEALTH_CHECK_ID already uses TRIGGER_PATH=$TRIGGER_PATH; set TRIGGER_PATH to a different path"
+      return 1
+    fi
+    echo "    health check $HEALTH_CHECK_ID: ResourcePath=$ORIGINAL_RESOURCE_PATH FailureThreshold=$ORIGINAL_FAILURE_THRESHOLD (Disabled=false Inverted=false)"
   fi
 
   local url
@@ -447,7 +509,9 @@ phase_seed_primary() {
 
 phase_failover() {
   if (( DRY_RUN )); then
-    print_cmd aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --disabled
+    print_cmd aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" \
+      --resource-path "$TRIGGER_PATH" --failure-threshold 1
+    echo "[dry-run] then re-read ResourcePath and FailureThreshold with get-health-check and require $TRIGGER_PATH and 1"
     print_cmd curl -sS -m 10 "https://$CHECKOUT_FQDN/healthz"
     echo "[dry-run] poll every ${POLL_INTERVAL}s until region == $SECONDARY_REGION (timeout ${FAILOVER_TIMEOUT}s)"
     return 0
@@ -457,7 +521,8 @@ phase_failover() {
     cat <<EOF
 
 Target: checkout=$CHECKOUT_FQDN  primary=$PRIMARY_REGION  secondary=$SECONDARY_REGION
-Action: disable health check $HEALTH_CHECK_ID and force traffic to $SECONDARY_REGION.
+Action: point health check $HEALTH_CHECK_ID at $TRIGGER_PATH with failure threshold 1
+        (Route 53 then reports the primary unhealthy) and force traffic to $SECONDARY_REGION.
 EOF
     printf 'Type "yes" to start the failover: '
     local answer=""
@@ -468,15 +533,19 @@ EOF
     fi
   fi
 
-  if ! set_health_check_disabled --disabled "disable"; then
+  # Set the flag before the update so the exit trap restores the originals even
+  # if the update fails partway.
+  HEALTH_CHECK_TRIGGERED_BY_US=1
+  if ! hc_set "$TRIGGER_PATH" 1 "point at $TRIGGER_PATH"; then
     return 1
   fi
-  HEALTH_CHECK_DISABLED_BY_US=1
 
   local start region deadline
   start="$(now_epoch)"
   deadline=$(( SECONDS + FAILOVER_TIMEOUT ))
-  echo "    health check $HEALTH_CHECK_ID disabled: $HC_DISABLED_VALUE; polling https://$CHECKOUT_FQDN/healthz"
+  echo "    health check $HEALTH_CHECK_ID now ResourcePath=$TRIGGER_PATH FailureThreshold=1 (verified)"
+  echo "    detection is about check interval x failure threshold (30s x 1 at the default 30s interval), plus the DNS record TTL"
+  echo "    polling https://$CHECKOUT_FQDN/healthz"
   while true; do
     http_request GET "https://$CHECKOUT_FQDN/healthz"
     region=""
@@ -655,26 +724,28 @@ phase_failback() {
     if (( HOLD_BEFORE_FAILBACK )); then
       echo "[dry-run] would pause for Enter before failback"
     fi
-    print_cmd aws route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --no-disabled
+    echo '[dry-run] restore the originals read in preflight (values shown as variables):'
+    echo "[dry-run] aws route53 update-health-check --health-check-id $HEALTH_CHECK_ID --resource-path \"\$ORIGINAL_RESOURCE_PATH\" --failure-threshold \"\$ORIGINAL_FAILURE_THRESHOLD\""
+    echo '[dry-run] then re-read ResourcePath and FailureThreshold with get-health-check and require the originals'
     print_cmd curl -sS -m 10 "https://$CHECKOUT_FQDN/healthz"
     echo "[dry-run] poll every ${POLL_INTERVAL}s until region == $PRIMARY_REGION (timeout ${FAILOVER_TIMEOUT}s)"
     return 0
   fi
 
   if (( HOLD_BEFORE_FAILBACK )); then
-    printf 'Traffic is on %s. Press Enter to re-enable the health check and fail back: ' "$SECONDARY_REGION"
+    printf 'Traffic is on %s. Press Enter to restore the health check and fail back: ' "$SECONDARY_REGION"
     read -r _ || true
   fi
 
-  if ! set_health_check_disabled --no-disabled "re-enable"; then
+  if ! hc_set "$ORIGINAL_RESOURCE_PATH" "$ORIGINAL_FAILURE_THRESHOLD" "restore"; then
     return 1
   fi
-  HEALTH_CHECK_REENABLED=1
 
   local start region deadline
   start="$(now_epoch)"
   deadline=$(( SECONDS + FAILOVER_TIMEOUT ))
-  echo "    health check $HEALTH_CHECK_ID enabled: disabled=$HC_DISABLED_VALUE; polling https://$CHECKOUT_FQDN/healthz"
+  echo "    health check $HEALTH_CHECK_ID restored: ResourcePath=$ORIGINAL_RESOURCE_PATH FailureThreshold=$ORIGINAL_FAILURE_THRESHOLD (verified)"
+  echo "    polling https://$CHECKOUT_FQDN/healthz"
   while true; do
     http_request GET "https://$CHECKOUT_FQDN/healthz"
     region=""
@@ -684,6 +755,7 @@ phase_failback() {
     echo "    HTTP $HTTP_STATUS region=${region:-unknown}"
     if [[ "$region" == "$PRIMARY_REGION" ]]; then
       FAILBACK_SECONDS=$(( $(now_epoch) - start ))
+      FAILBACK_COMPLETE=1
       echo "    serving from $PRIMARY_REGION after ${FAILBACK_SECONDS}s"
       return 0
     fi
@@ -793,16 +865,18 @@ cleanup() {
   if (( DRY_RUN )); then
     return 0
   fi
-  if (( HEALTH_CHECK_DISABLED_BY_US )) && (( ! HEALTH_CHECK_REENABLED )); then
+  if (( HEALTH_CHECK_TRIGGERED_BY_US )) && (( ! FAILBACK_COMPLETE )); then
+    local manual="aws route53 update-health-check --health-check-id $HEALTH_CHECK_ID --resource-path '$ORIGINAL_RESOURCE_PATH' --failure-threshold $ORIGINAL_FAILURE_THRESHOLD"
     if (( SKIP_FAILBACK )); then
-      warn "health check $HEALTH_CHECK_ID left disabled (--skip-failback)"
+      warn "IMPORTANT: health check $HEALTH_CHECK_ID left pointing at $TRIGGER_PATH (--skip-failback). Restore it when you are done: $manual"
     else
-      warn "drill did not complete failback; re-enabling Route 53 health check $HEALTH_CHECK_ID"
-      # set_health_check_disabled already warns with the CLI error on failure.
-      if [[ -n "$HEALTH_CHECK_ID" ]] && set_health_check_disabled --no-disabled "re-enable"; then
-        warn "health check $HEALTH_CHECK_ID re-enabled"
+      warn "IMPORTANT: drill did not complete failback; restoring health check $HEALTH_CHECK_ID to ResourcePath=$ORIGINAL_RESOURCE_PATH FailureThreshold=$ORIGINAL_FAILURE_THRESHOLD"
+      # hc_set already warns with the CLI error or the mismatch on failure.
+      if [[ -n "$HEALTH_CHECK_ID" && -n "$ORIGINAL_RESOURCE_PATH" ]] \
+        && hc_set "$ORIGINAL_RESOURCE_PATH" "$ORIGINAL_FAILURE_THRESHOLD" "restore"; then
+        warn "health check $HEALTH_CHECK_ID restored"
       else
-        warn "health check $HEALTH_CHECK_ID must be re-enabled manually"
+        warn "IMPORTANT: health check $HEALTH_CHECK_ID MUST be restored manually: $manual"
       fi
     fi
   fi

@@ -199,35 +199,43 @@ If this fails with a certificate error or `403`, the custom domain is not wired 
 ./failover-drill.sh --yes             # run the live drill
 ```
 
-The dry run still resolves outputs, but it mutates nothing and only prints the regional `/healthz` checks (read-only; no calls). Without `--yes` the script prints the target and waits for you to type `yes` before it disables the health check.
+The dry run still resolves outputs, but it mutates nothing and only prints the regional `/healthz` checks (read-only; no calls). Without `--yes` the script prints the target and waits for you to type `yes` before it changes the health check.
+
+Before it starts, the preflight reads the health check's current settings. It refuses to run if the check is **disabled** (`Disabled=true`) or **inverted** (`Inverted=true`), or if it has no resource path. See [Three ways to simulate an outage](#three-ways-to-simulate-an-outage) for why a disabled check cannot drive a failover.
 
 The script sets `AWS_PAGER=cat` at startup and captures the output of every `aws` call, so the AWS CLI never starts a pager (`less`) and you never have to press `q`. If you run `aws` commands from this README by hand and the CLI pages its output, either set `AWS_PAGER=cat` for the shell or add `--no-cli-pager` to the command. `--no-cli-pager` is not available in every CLI version, so the script does not depend on it.
 
-`jq` is optional. When it is on `PATH`, the script pipes the Route 53 health-check JSON through `jq` to read the `Disabled` field. When it is not, the script falls back to `--query 'HealthCheck.HealthCheckConfig.Disabled' --output text`. Either way the full JSON stays off the terminal. Python 3 still parses the API JSON for the endpoint checks. The manual commands below use the `--query` form, so they work without `jq`.
+`jq` is optional. The script reads the health check's settings with `aws route53 get-health-check`. When `jq` is on `PATH`, the JSON goes through `jq`; when it is not, the script uses `--query 'HealthCheck.HealthCheckConfig.<Field>' --output text`. Either way the full JSON stays off the terminal. Python 3 still parses the API JSON for the endpoint checks. The manual commands below use the `--query` form, so they work without `jq`.
+
+The script never parses the response of `update-health-check`. That response has a different shape (its settings are not under `HealthCheckConfig`). The script checks the exit code, then re-reads `ResourcePath` and `FailureThreshold` with `get-health-check` to confirm each change applied.
 
 ### What each phase proves
 
 | Phase | What it does | What it proves |
 |-------|--------------|----------------|
-| `preflight` | Checks `tofu`, `aws`, `curl`, `python3` on `PATH`; reads the six outputs; `GET`s both regional `/healthz`. | The example is applied and both regions are healthy before you start. |
+| `preflight` | Checks `tofu`, `aws`, `curl`, `python3` on `PATH`; reads the six outputs; reads the health check's `Disabled`, `Inverted`, `ResourcePath` and `FailureThreshold` with `get-health-check` (read-only) and records the two originals; `GET`s both regional `/healthz`. Refuses to start if the check is disabled or inverted, or has no resource path. | The example is applied, both regions are healthy, and the check is in a state a drill can use. |
 | `ensure-sku` | Creates `drill-sku` at `DRILL_SKU_QUANTITY` (100000) **only if it does not exist**; leaves an existing quantity alone. | The drill has stock and never touches a real SKU. |
 | `seed-primary` | `POST`s `--orders` (default 3) checkouts to the primary execute-api endpoint (`drill-<epoch>-NN`). | The primary accepts writes right before the flap, and gives the integrity phase orders written on the primary. |
-| `failover` | `aws route53 update-health-check --disabled` (disables the check; output through `jq` when installed, else `--query`), then polls `https://$CHECKOUT_FQDN/healthz` until `region` is the secondary. | The failover records move traffic, and reports how long it took. |
+| `failover` | `aws route53 update-health-check --resource-path "$TRIGGER_PATH" --failure-threshold 1` (default `TRIGGER_PATH=/failover-drill-unhealthy`), re-reads the check to confirm both values, then polls `https://$CHECKOUT_FQDN/healthz` until `region` is the secondary. | The failover records move traffic, and reports how long it took. |
 | `seed-secondary` | `POST`s another `--orders` to the secondary execute-api endpoint (`drill-<epoch>-s-NN`). | The standby accepts writes directly while it is serving. |
 | `integrity` | Reads every drill order from both regions with `--consistent-read`, waits until both copies agree on `sku`/`quantity`/`status`, and measures per-order replication lag. | Writes reached both replicas; the lag is an empirical RPO. |
 | `idempotency` | Replays the first primary order unchanged (expects 200 and no inventory movement), then replays it with a different quantity (expects 409 `order_id_conflict`). | Replay is a no-op and a conflicting reuse of an `order_id` is rejected. |
-| `failback` | `aws route53 update-health-check --no-disabled`, then polls until `region` is the primary. | Traffic returns to the primary. |
+| `failback` | `aws route53 update-health-check --resource-path "$ORIGINAL_RESOURCE_PATH" --failure-threshold "$ORIGINAL_FAILURE_THRESHOLD"` (the values recorded in preflight), re-reads the check to confirm, then polls until `region` is the primary. | Traffic returns to the primary, and the check is back to its original settings. |
 | `sweeper` | Waits until every drill order is `fulfilled` in the secondary (the standby runs the sweeper). | The sweeper promotes `pending` orders. |
 
 The failover phase prints a live `HTTP <code> region=<region>` line on every poll and the summary reports the measured failover and failback durations, plus max and mean replication lag.
 
-Disabling the check is immediate — Route 53 treats a disabled check as unhealthy — so that swap is dominated by the 60 s record TTL and Route 53 publication time, often under a minute. When the check fails on its own instead (modes b and c below), add the detection window: a 30 s interval and 3 consecutive failures mark the primary unhealthy after about 90 s. Either way the budget is **2.5–3 minutes**, inside the 5-minute RTO, and the script reports the real number.
+The script's trigger is fast. It points the check at `TRIGGER_PATH` and sets the failure threshold to 1, so the check reports the primary unhealthy after one failed probe: about one check interval (30 s with the default interval). The 60 s record TTL and Route 53 publication time add to that. The script reports the measured failover time.
+
+When the check fails on its own instead (modes b and c below), the threshold you configured applies: with a 30 s interval and 3 consecutive failures, the primary is marked unhealthy after about 90 s. Either way the budget is well inside the 5-minute RTO.
 
 ### Three ways to simulate an outage
 
 The script uses the first. The others exercise different layers, and each has a tradeoff.
 
-**a. Disable the health check — what the script does.** This simulates "the region is down" at the DNS layer: the origin still works, but Route 53 is told the primary is unhealthy. It is instant, fully reversible, breaks no resources, and never touches the app. It proves the failover records and TTL behaviour. It does *not* prove the health check would notice a real outage — you are making the decision for it.
+**a. Point the health check at a failing path — what the script does.** The script sets the check's `ResourcePath` to `TRIGGER_PATH` (default `/failover-drill-unhealthy`). The primary API returns 404 for that path, and Route 53 counts a 404 as a failed check. The origin still works and nothing else is touched. Route 53 is told the primary is unhealthy, so this simulates "the region is down" at the DNS layer. It is reversible (the script restores the original path and threshold), breaks no resources, and never touches the app. It proves the failover records and TTL behaviour. It does *not* prove the health check would notice a real outage — you are making the decision for it.
+
+> **Disabling the health check does not cause failover.** Route 53 treats `Disabled=true` as "always healthy", so traffic stays on the primary. This is the trap we hit: an earlier version of this drill disabled the check and never failed over. Do not disable the check to simulate an outage. The script refuses to start if the check is already disabled.
 
 **b. Throttle the API stage to zero (the old burst=0 drill).** Set the primary stage's rate and burst limits to 0 so every request returns HTTP 429, then restore them. This simulates an API-level outage and does exercise the health check's own detection (the `/healthz` call fails, ~90 s, then failover). It only breaks the HTTP path: Lambda, DynamoDB and the regional custom domain are untouched, and restoring the limits is manual.
 
@@ -280,44 +288,54 @@ Conflicts are not merged. If the same `order_id` is later written with a differe
 
 - **`--yes` is required for the failover action.** Without it the script prints the target and waits for you to type `yes`.
 - **`--dry-run` prints every mutation and API call and executes none.** The preflight still reads the tofu outputs; it prints the regional `/healthz` checks (read-only; no calls) instead of making them.
-- **An exit trap re-enables the check.** If the run exits early — an error, Ctrl-C, `SIGTERM` — after the script disabled the health check and before failback completed, the trap runs `aws route53 update-health-check --no-disabled`. A failed drill does not leave traffic pinned to the secondary.
-- **`--skip-failback` is the deliberate exception.** It leaves the check disabled and traffic on the secondary so you can inspect the standby. The trap does not re-enable it in that mode; re-enable it yourself when you are done.
+- **An exit trap restores the check.** If the run exits early — an error, Ctrl-C, `SIGTERM` — after the script changed the check's path or threshold and before failback completed, the trap sets `--resource-path` and `--failure-threshold` back to the values recorded in preflight, and confirms them. If that restore also fails, the script prints the exact command to run by hand. A failed drill does not leave traffic pinned to the secondary.
+- **`--skip-failback` is the deliberate exception.** It leaves the check on `TRIGGER_PATH` and traffic on the secondary so you can inspect the standby. The trap does not restore it in that mode; restore it yourself when you are done.
 - **The drill uses a dedicated `drill-sku`.** `ensure-sku` creates it at 100000 units if it is missing, and `--no-ensure-sku` skips the check entirely. Real SKUs are never consumed. Each drill order takes one unit from `drill-sku`, so a long series of drills can eventually exhaust it; delete or reset the item, or pick a different `SKU`, if that happens.
 
 Run `./failover-drill.sh --help` for the full flag list.
 
 | Flag | Effect |
 |------|--------|
-| `--yes` | Skip the confirmation before disabling the health check. |
+| `--yes` | Skip the confirmation before pointing the health check at `TRIGGER_PATH`. |
 | `--dry-run` | Print every mutation and API call; execute none. |
 | `--orders N` | Orders seeded per batch, primary and secondary. Default `3`; must be 1–50 (cost guard). |
 | `--interval S` | Polling interval in seconds. Default `15`. |
 | `--failover-timeout S` | Max wait for failover and failback. Default `600`. |
 | `--replica-timeout S` | Max wait for each order to replicate to both regions. Default `300`. |
 | `--sweep-wait S` | Max wait for the sweeper to fulfil every order. Default `600`. |
-| `--skip-failback` | Leave traffic on the secondary; does not re-enable the check. |
-| `--hold-before-failback` | Pause for Enter before re-enabling the check. |
+| `--skip-failback` | Leave traffic on the secondary; does not restore the check. |
+| `--hold-before-failback` | Pause for Enter before restoring the check. |
 | `--skip-integrity` | Skip the cross-region replication check. |
 | `--skip-sweeper` | Skip the sweeper wait. |
 | `--no-ensure-sku` | Do not create or verify the drill SKU. |
 | `--help`, `-h` | Print usage and exit. |
 
-Environment variables use the same names as the flags: `PRIMARY_REGION`, `SECONDARY_REGION`, `ORDERS`, `SKU` (default `drill-sku`), `POLL_INTERVAL`, `FAILOVER_TIMEOUT`, `REPLICA_TIMEOUT`, `SWEEP_WAIT`, and `DRILL_SKU_QUANTITY`. A summary block from every live run is appended to `data/fail-over-drill.log`.
+Environment variables use the same names as the flags: `PRIMARY_REGION`, `SECONDARY_REGION`, `ORDERS`, `SKU` (default `drill-sku`), `POLL_INTERVAL`, `FAILOVER_TIMEOUT`, `REPLICA_TIMEOUT`, `SWEEP_WAIT`, and `DRILL_SKU_QUANTITY`. `TRIGGER_PATH` (default `/failover-drill-unhealthy`) is the health check path the drill points at to fail the primary over. It must start with `/`, must not be the check's own resource path (`/healthz` in this example), and should be a path the primary API does not serve. A summary block from every live run is appended to `data/fail-over-drill.log`.
 
 ### Manual fallback
 
-If the script cannot run — for example a restricted IAM principal that cannot disable the health check — you can still force the DNS-layer failover by hand. This is the same mechanism the script uses, minus the seeding, integrity and sweeper checks. Run it from `examples/multi-region-failover`:
+If the script cannot run, you can still force the DNS-layer failover by hand. This is the same mechanism the script uses, minus the seeding, integrity and sweeper checks. Run it from `examples/multi-region-failover`:
 
 ```bash
 export CHECKOUT_FQDN=$(tofu -chdir=terraform/env/dev output -raw checkout_fqdn)
 export HEALTH_CHECK_ID=$(tofu -chdir=terraform/env/dev output -raw primary_health_check_id)
 export SECONDARY_REGION=${SECONDARY_REGION:-us-west-2}
+export TRIGGER_PATH=${TRIGGER_PATH:-/failover-drill-unhealthy}
 
-# Disable the check: Route 53 now treats the primary as unhealthy.
+# Record the settings to restore later. Read them only with get-health-check.
+ORIGINAL_RESOURCE_PATH=$(aws --no-cli-pager route53 get-health-check --health-check-id "$HEALTH_CHECK_ID" \
+  --query 'HealthCheck.HealthCheckConfig.ResourcePath' --output text)
+ORIGINAL_FAILURE_THRESHOLD=$(aws --no-cli-pager route53 get-health-check --health-check-id "$HEALTH_CHECK_ID" \
+  --query 'HealthCheck.HealthCheckConfig.FailureThreshold' --output text)
+
+# Point the check at a path the primary does not serve, with threshold 1. Route 53
+# then reports the primary unhealthy. Do not parse the update output; it has a
+# different shape. Confirm the change with get-health-check instead.
 # --no-cli-pager stops the CLI from opening less; on older CLI versions use AWS_PAGER=cat instead.
-aws --no-cli-pager route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --disabled \
-  --query 'HealthCheck.HealthCheckConfig.Disabled' --output text
-aws --no-cli-pager route53 get-health-check-status --health-check-id "$HEALTH_CHECK_ID"
+aws --no-cli-pager route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" \
+  --resource-path "$TRIGGER_PATH" --failure-threshold 1 >/dev/null
+aws --no-cli-pager route53 get-health-check --health-check-id "$HEALTH_CHECK_ID" \
+  --query 'HealthCheck.HealthCheckConfig.[ResourcePath,FailureThreshold]' --output text
 
 # Watch the checkout hostname until the secondary answers.
 while true; do
@@ -328,12 +346,14 @@ while true; do
   sleep 15
 done
 
-# Fail back when done.
-aws --no-cli-pager route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --no-disabled \
-  --query 'HealthCheck.HealthCheckConfig.Disabled' --output text
+# Fail back when done: restore the recorded path and threshold, then confirm.
+aws --no-cli-pager route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" \
+  --resource-path "$ORIGINAL_RESOURCE_PATH" --failure-threshold "$ORIGINAL_FAILURE_THRESHOLD" >/dev/null
+aws --no-cli-pager route53 get-health-check --health-check-id "$HEALTH_CHECK_ID" \
+  --query 'HealthCheck.HealthCheckConfig.[ResourcePath,FailureThreshold]' --output text
 ```
 
-> An earlier version of this drill pointed the check at a `/broken` path (`aws route53 update-health-check --resource-path /broken`). That still works but is **superseded** by `failover-drill.sh`: disabling the check does not depend on a handler path that might change, and it is one flag to undo. Use the script unless you specifically need the manual steps.
+> **Do not disable the check to simulate an outage.** `Disabled=true` makes Route 53 treat the check as always healthy, so traffic stays on the primary. Use the path and threshold change above, or the script.
 
 ## Split-brain demo (the teaching moment)
 
@@ -359,17 +379,20 @@ This is deliberate. The example uses a single writer plus failover, not active/a
 
 ## Failback
 
-`failover-drill.sh` fails back on its own: after the idempotency phase it re-enables the health check and polls until the primary answers. `--skip-failback` is the only way it leaves traffic on the secondary, and that is for inspecting the standby, not a normal finish.
+`failover-drill.sh` fails back on its own: after the idempotency phase it restores the health check's original `ResourcePath` and `FailureThreshold` (recorded in preflight) and polls until the primary answers. `--skip-failback` is the only way it leaves traffic on the secondary, and that is for inspecting the standby, not a normal finish.
 
-If you disabled the check by hand (see [Manual fallback](#manual-fallback)), re-enable it and wait for the PRIMARY record to pass again and traffic to return:
+If you changed the check by hand (see [Manual fallback](#manual-fallback)), restore the path and threshold you recorded, then wait for the PRIMARY record to pass again and traffic to return:
 
 ```bash
 export CHECKOUT_FQDN=$(tofu -chdir=terraform/env/dev output -raw checkout_fqdn)
 export HEALTH_CHECK_ID=$(tofu -chdir=terraform/env/dev output -raw primary_health_check_id)
 export PRIMARY_REGION=${PRIMARY_REGION:-us-east-1}
+# ORIGINAL_RESOURCE_PATH and ORIGINAL_FAILURE_THRESHOLD: the values recorded in Manual fallback.
 
-aws --no-cli-pager route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" --no-disabled \
-  --query 'HealthCheck.HealthCheckConfig.Disabled' --output text
+aws --no-cli-pager route53 update-health-check --health-check-id "$HEALTH_CHECK_ID" \
+  --resource-path "$ORIGINAL_RESOURCE_PATH" --failure-threshold "$ORIGINAL_FAILURE_THRESHOLD" >/dev/null
+aws --no-cli-pager route53 get-health-check --health-check-id "$HEALTH_CHECK_ID" \
+  --query 'HealthCheck.HealthCheckConfig.[ResourcePath,FailureThreshold]' --output text
 
 while true; do
   region=$(curl -sS "https://$CHECKOUT_FQDN/healthz" \
